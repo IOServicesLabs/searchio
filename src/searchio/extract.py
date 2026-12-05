@@ -1484,6 +1484,12 @@ def _merge_row(kept: str, other: str) -> str:
     return " | ".join(parts + add + tail)
 
 
+#: listing_embedded_rows: a page worth parsing for embedded result rows
+#: carries a JSON island and something priced or rated in it.
+_EMBED_HINT = re.compile(r"""<script\b[^>]*(?:json|__NEXT_DATA__|data-deferred-state)[^>]*>|__INITIAL_STATE__"""
+                         r"""|__PRELOADED_STATE__|__APOLLO_STATE__|__NUXT__""", re.I)
+
+
 def with_listings(text: str, html: str, url: str = "", *, packages: bool | None = None) -> str:
     """structured_listings: ``text`` plus the page's listing cards, when the
     prose extraction did not keep them. Rows already present (by VIN, else
@@ -1580,7 +1586,18 @@ def with_listings(text: str, html: str, url: str = "", *, packages: bool | None 
                 parts = [name, f"VIN {vin}" if vin else "", hist, link]
                 out.append("- " + " | ".join(x for x in parts if x))
     total = None
-    if getattr(s, "listing_result_count", False) and (out or len(text) < 500):
+    if not out and not compact and getattr(s, "listing_embedded_rows", False)             and ("rice" in html or "ating" in html) and _EMBED_HINT.search(html):
+        # listing_embedded_rows: no priced record was found, but the page may
+        # embed its result list as display objects (a price that is a label,
+        # an id instead of a link): rows by shape, from searchio.embedded.
+        from .embedded import listings_text
+
+        try:
+            lines, total = listings_text(html, url, limit=_MAX_ROWS)
+        except Exception:  # noqa: BLE001 -- the read stands without them
+            lines = []
+        out = [f"- {line}" for line in lines]
+    if total is None and getattr(s, "listing_result_count", False) and (out or len(text) < 500):
         total = _result_count(html)
     if total == 0 and not out:
         # A search that matched nothing reads as just that, not as a page

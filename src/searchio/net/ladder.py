@@ -637,6 +637,9 @@ def _hop_headers(headers: dict[str, str], entry_url: str, current: str) -> dict[
 #: ladder must not see each other's tenant) names the jar; nested internal
 #: refetches inherit it.
 _FETCH_SESSION: contextvars.ContextVar[str] = contextvars.ContextVar("searchio_fetch_session", default="")
+#: Site login: set while the login hook runs a fetch, so the fetch it makes
+#: does not enter the hook again.
+_IN_LOGIN_HOOK: contextvars.ContextVar[bool] = contextvars.ContextVar("searchio_in_login_hook", default=False)
 #: serp_max_wait_s: the longest a fetch in this context may sleep on the
 #: per-domain limiter before failing Throttled (set by the router around
 #: provider calls; None = wait as long as the limiter says).
@@ -1047,9 +1050,6 @@ class Ladder:
         self.session_id = session_id or str(int(time.time()))
         #: Per-tenant cheap-tier cookie jars, LRU-bounded (bug 135).
         self._jars: OrderedDict[str, httpx.Cookies] = OrderedDict()
-        #: learn_rendered_first: host -> monotonic expiry of "opens on the
-        #: challenge browser", set when only that browser's rescue got through.
-        self._learned_rf: dict[str, float] = {}
         self._closed = False
         #: Threads for the blocking tiers (bug 140): tier 1 and PDF
         #: extraction ran on the loop's DEFAULT executor -- 8 threads on a
@@ -1076,6 +1076,26 @@ class Ladder:
         # jars. An unset sessions_dir is a store that always misses -- nothing
         # in searchio changes behaviour until the directory exists.
         self.sessions = SessionStore(self.s.sessions_dir, self.s.state_dir)
+        #: Site login: set by the Engine (searchio.login.LoginManager); None
+        #: leaves every fetch exactly as it was.
+        self.login_hook: Any = None
+        # Warm session pool (net/warmpool.py): independent, pre-warmed browser
+        # identities leased when a vendor refuses the one challenge browser.
+        # Built only when enabled, so a default install opens no pool store
+        # and imports nothing; its maintainer starts with warm() or on the
+        # first lease, never at construction (no running loop here).
+        self.warmpool: Any = None
+        if int(getattr(self.s, "warm_pool_size", 0) or 0) > 0:
+            from .warmpool import WarmPool
+
+            self.warmpool = WarmPool(self.s)
+            self.warmpool.prime_fn = self._warm_prime
+        #: warm_pool_first_ttl_s: host -> monotonic expiry of "opens on a warm
+        #: session", set when only a warm session's pass got the host through.
+        self._warm_first: dict[str, float] = {}
+        #: host -> monotonic expiry of "a warm pass banked a challenge cookie
+        #: here": the cheap tiers get one try at replaying it (_warm_learn).
+        self._warm_banked: dict[str, float] = {}
         self.limiter = DomainLimiter(
             rps=self.s.per_domain_rps,
             burst=self.s.per_domain_burst,
@@ -1270,6 +1290,18 @@ class Ladder:
         from an expired cache entry up to that many seconds past its TTL.
         On a link that drops out, a page read an hour ago beats an error.
         """
+        # Site login (searchio.login): a read of a site the user listed that
+        # comes back logged out signs in again once, then reads again. The
+        # hook calls back into this method; the flag keeps that call plain.
+        hook = getattr(self, "login_hook", None)
+        if hook is not None and not _IN_LOGIN_HOOK.get() and hook.covers(url):
+            tok_login = _IN_LOGIN_HOOK.set(True)
+            try:
+                return await hook.read(
+                    self.fetch, url, max_tier=max_tier, force_tier=force_tier,
+                    use_cache=use_cache, referer=referer, rendered=rendered, session=session)
+            finally:
+                _IN_LOGIN_HOOK.reset(tok_login)
         try:
             return await self._fetch_shared(
                 url, max_tier=max_tier, force_tier=force_tier, use_cache=use_cache,
@@ -1456,12 +1488,41 @@ class Ladder:
                 cond_stale = old
                 cond_tok = COND_HEADERS.set(cond)
         try:
-            res = await self._climb(url, dom, ceiling, rinfo, max_tier=max_tier,
-                                    force_tier=force_tier, use_cache=use_cache,
-                                    referer=referer, rendered=rendered, started=started,
-                                    cond_stale=cond_stale)
+            if self._warm_opens(dom, ceiling, force_tier, rinfo):
+                # A warm session got this host through recently: open there
+                # instead of paying the whole refused climb first. A miss
+                # unlearns the host and falls through to the normal climb.
+                res = await self._warm_pass(url, dom, started=started, use_cache=use_cache,
+                                            rendered=rendered, esc=["warm_first"], paid=False)
+                if res is not None:
+                    return res
+                self._warm_first.pop(dom, None)
+            try:
+                res = await self._climb(url, dom, ceiling, rinfo, max_tier=max_tier,
+                                        force_tier=force_tier, use_cache=use_cache,
+                                        referer=referer, rendered=rendered, started=started,
+                                        cond_stale=cond_stale)
+            except (Blocked, TransientError) as exc:
+                # Every tier this fetch may use was refused. The refusal
+                # judged ONE identity (the cheap tiers' fingerprint, then the
+                # shared challenge browser); a warm session is another one.
+                # A climb that ended without content AFTER a wall counts too:
+                # _climb names the wall the rescue browser was launched over.
+                blk = exc if isinstance(exc, Blocked) else getattr(exc, "superseded_block", None)
+                if blk is None or not self._warm_rescues(blk, ceiling, force_tier):
+                    raise
+                esc = list(getattr(blk, "escalations", None) or [f"blocked:{blk.reason}"])
+                res = await self._warm_pass(url, dom, started=started, use_cache=use_cache,
+                                            rendered=rendered, esc=esc, paid=True)
+                if res is None:
+                    raise
             if getattr(self.s, "addrset_tier_memo", False) and not res.from_cache:
                 self._addrset_learn(url, res)
+            if (res.tier < 2 and not res.from_cache and self.warmpool is not None
+                    and "tier2:warm_session" not in res.escalations):
+                cheap = getattr(self.warmpool, "need_cheap", None)
+                if cheap is not None:
+                    cheap(dom)  # a cheap tier reads it again: stop opening it on the pool
             return res
         finally:
             if cond_tok is not None:
@@ -1486,6 +1547,10 @@ class Ladder:
                 raise Blocked("disallowed_by_robots", vendor="robots")
 
         start = force_tier if force_tier is not None else self.profiles.start_tier(dom, ceiling)
+        #: Whether this climb opened on tier 1 to replay a banked challenge
+        #: cookie (clearance_start_tier): the render-first memo is learned
+        #: only once that cheaper route was tried and refused.
+        clearance_replayed = False
         if force_tier is None and getattr(self.s, "serp_tier_hints", False):
             start = self._hinted_start(dom, start, ceiling)
         if (force_tier is None and start == 0 and ceiling >= 1 and not rendered
@@ -1509,6 +1574,7 @@ class Ladder:
             banked = self.clearance.get(dom)
             if banked is not None and banked.has_challenge_cookie():
                 start = 1
+                clearance_replayed = True
                 self._bump("clearance_start_tier1")
         #: Adaptive-host opener (probe ec52690, config comment on
         #: ``rendered_first_domains``): hosts in that class 429 the initial
@@ -1527,6 +1593,8 @@ class Ladder:
             and _FETCH_SESSION.get() in ("", self.session_id)
             and ((start < 2 and self._rendered_first(dom)) or self._learned_first(dom))
         )
+        #: The opener came from the learned memo, not the operator's list.
+        memo_opener = opener and not (start < 2 and self._rendered_first(dom))
 
         def advance() -> None:
             """Move to the next tier -- or, after a failed opener, hand off
@@ -1534,12 +1602,18 @@ class Ladder:
             nonlocal tier, rendered_pass, fallback_pending
             if fallback_pending:
                 fallback_pending = False
-                self._learned_rf.pop(dom, None)  # the browser-first pass failed: unlearn
+                if memo_opener and self.profiles.forget_render_first(dom):
+                    # The render stopped serving this host: unlearn, so the
+                    # next read climbs (and may end on the warm pool).
+                    self._bump("render_first_unlearned")
                 tier, rendered_pass = start, bool(rendered)
             else:
                 tier += 1
 
         escalations: list[str] = []
+        if memo_opener:
+            escalations.append("tier2:render_first")
+            self._bump("render_first_open")
         last_block: Blocked | None = None
         #: The tier that drew the most recent block: a thin page from a
         #: HIGHER tier got past that wall and outranks it (iteration 31).
@@ -1570,6 +1644,10 @@ class Ladder:
         #: always runs first, then the SAME tier runs again with the jar.
         session_retried = False
         session: SiteSession | None = None
+        if sess0 is not None and getattr(sess0, "eager", False):
+            # Site login: a session the user's own sign-in made rides from
+            # the first attempt (SiteSession.eager says why).
+            session, session_retried = sess0, True
         #: Whether the current tier-2 pass (if tier 2 is where we are) goes
         #: through the challenge sidecar instead of the primary one.
         rendered_pass = bool(rendered) or opener
@@ -1844,13 +1922,32 @@ class Ladder:
                 )
                 if served_rendered:
                     self._bump("tier2_rendered")
-                    if (getattr(self.s, "learn_rendered_first", False)
-                            and (opener or "tier2:auto_rendered" in escalations)):
-                        self._learned_rf[dom] = time.monotonic() + self.s.learn_rendered_first_ttl_s
+                elif (force_tier is None and ceiling >= 2
+                        and getattr(self.s, "learn_rendered_first", False)
+                        and self.profiles.forget_render_first(dom)):
+                    # A cheaper rung reads this host again (the memo expired
+                    # into a normal climb, or a tenant's own climb passed).
+                    self._bump("render_first_unlearned")
                 if tier == 2:
                     # The browser just paid for a challenge. Bank the cookie
                     # so the next page on this host costs a tier-1 request.
                     await self._bank_clearance(dom, self._client_for(rendered_pass))
+                if (served_rendered and getattr(self.s, "learn_rendered_first", False)
+                        and (memo_opener or "tier2:auto_rendered" in escalations)):
+                    # learn_rendered_first: only the real browser's render got
+                    # this host through, so its next reads open there. One
+                    # exception: a challenge cookie banked just now gives tier
+                    # 1 one chance to replay it (clearance_start_tier) -- a
+                    # tier-1 request costs a fraction of a render. A host that
+                    # refused that replay in this very climb is learned.
+                    banked = self.clearance.get(dom) if self.clearance.enabled else None
+                    replay_open = (banked is not None and banked.has_challenge_cookie()
+                                   and getattr(self.s, "clearance_start_tier", False)
+                                   and not clearance_replayed and not memo_opener)
+                    if not replay_open:
+                        self.profiles.note_render_first(
+                            dom, float(self.s.learn_rendered_first_ttl_s))
+                        self._bump("render_first_learned")
                 await robots_landing_gate(final_url, escalations)
                 out = FetchResult(
                     url=url,
@@ -1992,6 +2089,12 @@ class Ladder:
                 escalations.append("tier2:auto_rendered")
                 if verdict.blocked:
                     rescued_block = Blocked(verdict.reason, verdict.vendor or seen_vendor, status)
+                    if getattr(self.s, "escalate_no_wait", False):
+                        # The rescue is the same logical request as the pass
+                        # that just drew the wall: it does not wait out the
+                        # backoff the cheap tiers' blocks set (5 s live on
+                        # yelp.com, between the engine's 403 and the render).
+                        permit_paid = True
                 continue
 
             if verdict.blocked:
@@ -2159,6 +2262,8 @@ class Ladder:
 
         if last_block:
             last_block.args = (f"{last_block.args[0]} after {escalations}",)
+            # The warm-session pass (see _fetch) continues this history.
+            last_block.escalations = escalations
             raise last_block
         if rescued_block is not None and last_transient is not None:
             # The rescue never got an answer (its sidecar died, its network
@@ -2168,10 +2273,21 @@ class Ladder:
             rescued_block.args = (
                 f"{rescued_block.args[0]} after {escalations} "
                 f"(rescue failed: {last_transient})",)
+            rescued_block.escalations = escalations
             raise rescued_block
         if last_transient:
             raise TransientError(f"{url}: {last_transient} (tried {escalations})")
-        raise TransientError(f"{url}: no usable content (tried {escalations})")
+        empty = TransientError(f"{url}: no usable content (tried {escalations})")
+        if rescued_block is not None:
+            # The rescue browser answered, but not with the page. Seen live
+            # on indeed.com: the engine drew Cloudflare's 403, the shared
+            # browser then a bare 401 -- neither a wall by the classifier nor
+            # content. The 401 is the later word for THIS identity, so the
+            # outcome stays "no usable content"; the wall rides along so the
+            # warm-session pass (see _fetch) can try another identity.
+            rescued_block.escalations = escalations
+            empty.superseded_block = rescued_block  # type: ignore[attr-defined]
+        raise empty
 
     async def close(self) -> None:
         self._closed = True
@@ -2206,6 +2322,14 @@ class Ladder:
             self._challenge = None
         if getattr(self, "_owns_sidecar", True):
             await self.sidecar.close()
+        pool = getattr(self, "warmpool", None)
+        if pool is not None:
+            # Flushes each warm browser's profile to disk before the kill;
+            # a hard stop would lose the cookies it had not yet written.
+            try:
+                await pool.close()
+            except Exception:  # noqa: BLE001 -- shutdown is best effort
+                pass
         rates = getattr(self, "_rates", None)
         if rates is not None:
             rates.save(self.limiter)
@@ -2226,7 +2350,7 @@ class Ladder:
             memo.clear()
         tally = memo.setdefault(key, [set(), set()])
         host = urlsplit(url).hostname or ""
-        if res.tier == 1 and any(e in ("tier0:http_403", "tier0:http_429")
+        if res.tier == 1 and any(e in ("tier0:http_403", "tier0:http_429", "tier0:http_429_challenge")
                                  for e in res.escalations):
             tally[0].add(host)
         elif res.tier == 0:
@@ -2338,12 +2462,16 @@ class Ladder:
                 # tier-2 read. Engine only -- a Chromium launch is not a
                 # cost to pay on spec.
                 jobs.append(self.sidecar.ensure())
+            if self.warmpool is not None:
+                # Long-lived processes start the pool's maintainer here, so
+                # sessions are warming before the first wall asks for one.
+                jobs.append(self.warmpool.start())
             await asyncio.gather(*jobs, return_exceptions=True)
         except Exception:  # noqa: BLE001 -- warm-up is an optimization
             pass
 
     def stats(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "tiers": dict(self._stats),
             "cache": self.cache.stats(),
             "sidecar_available": self.sidecar.available,
@@ -2351,6 +2479,12 @@ class Ladder:
             "challenge_built": self._challenge is not None,
             "capture_notes": list(self._capture_notes),
         }
+        if self.warmpool is not None:
+            try:
+                out["warm_pool"] = self.warmpool.status()
+            except Exception:  # noqa: BLE001 -- a status read never fails stats
+                out["warm_pool"] = {"enabled": True, "available": False}
+        return out
 
     # ── tiers ────────────────────────────────────────────────────────────────
 
@@ -2436,16 +2570,11 @@ class Ladder:
 
     def _learned_first(self, dom: str) -> bool:
         """learn_rendered_first: this host's last read got through only on
-        the challenge browser's rescue, recently enough to open there."""
+        the challenge browser's rescue, recently enough to open there. The
+        memo lives in the domain-profile store, so it outlasts the process."""
         if not getattr(self.s, "learn_rendered_first", False):
             return False
-        exp = self._learned_rf.get(dom)
-        if exp is None:
-            return False
-        if exp > time.monotonic():
-            return True
-        self._learned_rf.pop(dom, None)
-        return False
+        return self.profiles.render_first(dom)
 
     def _rendered_first(self, dom: str) -> bool:
         """Whether this domain opens on the challenge sidecar (Settings'
@@ -2457,6 +2586,308 @@ class Ladder:
             if e and (dom == e or dom.endswith("." + e)):
                 return True
         return False
+
+    # ── warm session pool ────────────────────────────────────────────────────
+
+    #: Block reasons that carry a challenge signature (blocks.classify): the
+    #: page served WAS a wall, whether or not a vendor named itself.
+    _WARM_REASONS = ("widget:", "title:", "marker:", "weak:", "edge_ref", "http_503_challenge",
+                     "http_429_challenge", "http_401_challenge", "waf_action:")
+
+    def _warm_usable(self, ceiling: int, force_tier: int | None) -> bool:
+        """Whether this fetch may spend a warm session at all: the pool is
+        on, the caller's tier ceiling permits a browser, and no cheap tier
+        was forced (a tier-0/1 probe asked for exactly that tier's answer)."""
+        pool = self.warmpool
+        return (pool is not None and bool(getattr(pool, "enabled", False))
+                and ceiling >= 2 and force_tier in (None, 2))
+
+    def _warm_opens(self, dom: str, ceiling: int, force_tier: int | None,
+                    rinfo: RobotsInfo) -> bool:
+        """warm_pool_first_ttl_s: this host's last read got through only on
+        a warm session, recently enough to open there."""
+        if force_tier is not None:
+            return False
+        if not self._warm_usable(ceiling, force_tier):
+            return False
+        if _FETCH_SESSION.get() not in ("", self.session_id):
+            # A tenant-scoped fetch opens on the isolated tiers (bug 136): a
+            # warm profile's cookie store is shared, so a tenant reaches one
+            # only after its own request was actually refused.
+            return False
+        exp = self._warm_first.get(dom)
+        if exp is not None and exp <= time.monotonic():
+            self._warm_first.pop(dom, None)
+            exp = None
+        if exp is None:
+            # The pool's own list (kept on disk): a host that only a warm
+            # session ever got through opens there from the first read of
+            # this process on. A host whose clearance the cheap tiers are
+            # trying to replay right now keeps that one chance.
+            if self._warm_banked.get(dom, 0.0) > time.monotonic():
+                return False
+            needs = getattr(self.warmpool, "needs", None)
+            if needs is None or not needs(dom):
+                return False
+        # robots.txt outranks every route to a page: a disallowed URL falls
+        # through to the climb, which refuses it by name.
+        return self.robots.permits(rinfo)
+
+    def _warm_rescues(self, blk: Blocked, ceiling: int, force_tier: int | None) -> bool:
+        """Whether a climb's final Blocked earns one pass on a warm session.
+
+        A robots refusal never does. Under the default ``vendor`` policy the
+        block must be one a different IDENTITY can change: a named anti-bot
+        vendor, or a challenge page. A bare 403 nobody signed is the origin
+        refusing the request itself (bug 167's class), and a second browser
+        from the same address would draw it again.
+        """
+        if not self._warm_usable(ceiling, force_tier):
+            return False
+        mode = str(getattr(self.s, "warm_pool_rescue", "vendor") or "vendor").strip().lower()
+        if mode == "off" or blk.vendor == "robots" or blk.reason == "disallowed_by_robots":
+            return False
+        if mode == "any":
+            return True
+        return bool(blk.vendor) or str(blk.reason).startswith(self._WARM_REASONS)
+
+    async def _warm_lease(self, dom: str, *, wait: bool = True) -> Any:
+        """A warm session for ``dom``, waiting briefly for a busy one.
+
+        The pool itself never waits (a warm takes minutes; a fetch must not).
+        The short wait here covers the other case: every session exists but
+        is on another fetch or resting between two leases.
+        """
+        pool = self.warmpool
+        lease = await pool.acquire(dom)
+        wait_s = float(getattr(self.s, "warm_pool_wait_s", 0.0) or 0.0) if wait else 0.0
+        if lease is not None or wait_s <= 0:
+            return lease
+        try:
+            refuses = getattr(pool, "refuses", None)
+            if refuses is not None and refuses(dom):
+                # The host turned several identities away and let none in:
+                # it judges the address. Waiting cannot produce a session.
+                self._bump("warm_pool_hard_host")
+                return None
+            counts = pool.status().get("counts") or {}
+            held = int(counts.get("ready", 0) or 0) + int(counts.get("leased", 0) or 0)
+        except Exception:  # noqa: BLE001 -- a status read never fails a fetch
+            return None
+        if held <= 0:
+            return None  # nothing warmed yet: waiting cannot produce a session
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.5)
+            lease = await pool.acquire(dom)
+            if lease is not None:
+                self._bump("warm_pool_waited")
+                return lease
+        return None
+
+    async def _warm_prime(self, client: Any, url: str) -> str:
+        """The pool's prime: read a learned host's front page on a session
+        ahead of need. ``pass`` banks the clearance it earned, so the cheap
+        tiers can replay it on the first real read."""
+        dom = domain_of(url)
+        try:
+            info = await self.robots.check(url)
+            if not self.robots.permits(info):
+                return "neutral"
+            await self.limiter.acquire(dom, 30.0)
+            async with self.limiter.slot():
+                status, headers, body, ctype, _final = await self._tier2_via(client, url)
+            verdict = classify(status, headers, body, content_type=ctype,
+                               min_text=self.s.min_text_chars)
+            if verdict.blocked:
+                self._bump("warm_pool_prime_block")
+                return "block"
+            self._bump("warm_pool_prime_pass")
+            own_egress = (getattr(client, "proxy", "") or "") != (
+                self.s.browser_proxy or self.s.proxy or "")
+            if self.clearance.enabled and not own_egress:
+                await self._capture_clearance(dom, client, phase="first")
+            return "pass"
+        except SidecarUnavailable:
+            return "error"
+        except Exception:  # noqa: BLE001 -- a prime is an optimization
+            return "neutral"
+
+    def _warm_learn(self, dom: str, replayable: bool) -> bool:
+        """Decide where this host's next read opens, after a warm pass.
+
+        A pass that banked a challenge cookie gives the cheap tiers one
+        chance to replay it: a tier-1 request with the cookie costs a
+        fraction of a browser pass (Cloudflare's managed challenge works
+        this way). A host that is back here inside the window refused that
+        replay -- its clearance is tied to the browser itself (DataDome,
+        PerimeterX) -- so from then on it opens on the pool.
+        """
+        ttl = float(getattr(self.s, "warm_pool_first_ttl_s", 0.0) or 0.0)
+        if ttl <= 0:
+            return False
+        now = time.monotonic()
+        if replayable and dom not in self._warm_first and self._warm_banked.get(dom, 0.0) <= now:
+            self._warm_banked[dom] = now + ttl
+            while len(self._warm_banked) > 512:
+                self._warm_banked.pop(next(iter(self._warm_banked)))
+            return False
+        self._warm_first[dom] = now + ttl
+        while len(self._warm_first) > 512:
+            self._warm_first.pop(next(iter(self._warm_first)))
+        return True
+
+    async def _landing_gate(self, url: str, final: str, esc: list[str]) -> None:
+        """robots.txt applies to the URL actually served (bug 95): the
+        climb's own gate, for a pass that runs outside the climb."""
+        if not final or urlsplit(final)[:3] == urlsplit(url)[:3]:
+            return
+        info = await self.robots.check(final)
+        if info.allowed:
+            return
+        esc.append("robots:disallowed_redirect_target")
+        if not self.robots.permits(info):
+            raise Blocked("disallowed_by_robots", vendor="robots")
+
+    #: Identities one fetch may try. The second is only reached when the
+    #: site refused the first: the pool then offers a different one (the
+    #: refused session is kept away from that host).
+    _WARM_ATTEMPTS = 2
+
+    async def _warm_pass(self, url: str, dom: str, *, started: float, use_cache: bool,
+                         rendered: bool, esc: list[str], paid: bool) -> FetchResult | None:
+        """Read ``url`` on a leased warm session.
+
+        Returns the page, or None when no session was free or none served it
+        -- the caller's own outcome then stands, so a pool that cannot help
+        never turns a Blocked into a different error.
+
+        ``paid`` marks a pass that continues a climb that just drew its
+        block: the same logical request, so it does not wait out the backoff
+        that block set (the escalate_no_wait rule). An opening pass pays the
+        host's permit like any first request.
+        """
+        if not paid:
+            max_wait = MAX_LIMITER_WAIT.get()
+            if max_wait is None:
+                await self.limiter.acquire(dom)
+            else:
+                await self.limiter.acquire(dom, max_wait)
+        for attempt in range(self._WARM_ATTEMPTS):
+            res, refused = await self._warm_once(
+                url, dom, started=started, use_cache=use_cache, rendered=rendered,
+                esc=esc if attempt == 0 else esc + ["tier2:warm_session_blocked"],
+                wait=attempt == 0)
+            if res is not None or not refused:
+                return res
+        return None
+
+    async def _warm_once(self, url: str, dom: str, *, started: float, use_cache: bool,
+                         rendered: bool, esc: list[str],
+                         wait: bool) -> tuple[FetchResult | None, bool]:
+        """One identity's try: ``(page, False)``, or ``(None, refused)`` where
+        ``refused`` says the SITE turned this identity away (so another one
+        is worth a try) rather than no session being free or the page being
+        unusable for everyone.
+
+        The session is released with what the site said to it. ``block``
+        keeps this identity away from this host for a while. ``pass`` makes
+        it a preferred identity for the host: its profile now holds the
+        host's clearance. A cancelled fetch or a navigation that died says
+        nothing about the identity (``neutral``); a sidecar that stopped
+        answering is ``error`` and the pool drops that browser.
+        """
+        pool = self.warmpool
+        lease = await self._warm_lease(dom, wait=wait)
+        if lease is None:
+            self._bump("warm_pool_miss")
+            return None, False
+        self._bump("warm_pool_lease")
+        outcome, vendor = "neutral", ""
+        try:
+            async with self.limiter.slot():
+                status, headers, body, ctype, final_url = await self._tier2_via(lease.client, url)
+            verdict = classify(status, headers, body, content_type=ctype,
+                               min_text=self.s.min_text_chars)
+            vendor = verdict.vendor or ""
+            if verdict.blocked:
+                outcome = "block"
+                self._bump("warm_pool_block")
+                return None, True
+            # Not refused: whatever the page turns out to be, the identity passed.
+            outcome = "pass"
+            thin = (200 <= status < 300 and verdict.reason.startswith("too_thin")
+                    and verdict.text_len > 0 and len(body) >= MIN_THIN_BODY)
+            if not verdict.ok and not thin:
+                self._bump("warm_pool_unusable")
+                return None, False
+            esc = esc + ["tier2:warm_session"]
+            if not verdict.ok:
+                esc.append(f"accepted_thin:{verdict.reason}")
+            await self._landing_gate(url, final_url, esc)
+            self.limiter.record_success(dom)
+            self._bump("warm_pool_pass")
+            replayable = False
+            own_egress = (getattr(lease.client, "proxy", "") or "") != (
+                self.s.browser_proxy or self.s.proxy or "")
+            if self.clearance.enabled and not own_egress:
+                # Same egress as the shared browser, so the clearance this
+                # pass earned is replayable by the cheap tiers. A session
+                # with an egress of its own keeps its cookies in its own
+                # profile: clearance is bound to the address that earned it.
+                # One inline jar read, no background settle: the lease ends
+                # with this call and the pool may close that browser.
+                if await self._capture_clearance(dom, lease.client, phase="first") == "banked":
+                    banked = self.clearance.get(dom)
+                    replayable = banked is not None and banked.has_challenge_cookie()
+            listed = getattr(pool, "needs", None)
+            if replayable and listed is not None and listed(dom):
+                # The list says the cheap tiers could not replay this host's
+                # clearance before: no second chance for every new process.
+                replayable = False
+            opens = self._warm_learn(dom, replayable)
+            note = getattr(pool, "note_need", None)
+            if note is not None:
+                # Kept on disk: the next process opens this host on the pool
+                # too, and every session visits it ahead of need.
+                parts = urlsplit(final_url or url)
+                note(dom, origin=f"{parts.scheme}://{parts.netloc}/", replay=not opens)
+            out = FetchResult(
+                url=url,
+                final_url=final_url or url,
+                status=status,
+                body=body,
+                content_type=ctype,
+                tier=2,
+                via=TIER_NAMES[2],
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                escalations=esc,
+                rendered=True,
+            )
+            if use_cache:
+                self._cache_put(url, out.model_dump(exclude={"from_cache"}),
+                                variant=self._cache_variant(rendered), tier=2)
+            return out, False
+        except SidecarUnavailable:
+            outcome = "error"
+            self._bump("warm_pool_error")
+            return None, False
+        except Blocked:
+            raise  # the landing gate's robots refusal; the identity itself passed
+        except TargetRefused:
+            raise  # a policy refusal is permanent and outranks every other answer
+        except SearchioError:
+            # A dead navigation, an oversized body, a verb the sidecar failed:
+            # the fetch's problem, not the identity's.
+            self._bump("warm_pool_error")
+            return None, False
+        finally:
+            try:
+                # Shielded: a fetch cancelled mid-pass (a provider timeout, a
+                # hedge loser) must still hand the session back.
+                await asyncio.shield(pool.release(lease, outcome, vendor=vendor))
+            except Exception:  # noqa: BLE001 -- bookkeeping never fails a fetch
+                self._bump("warm_pool_release_error")
 
     def _build_challenge(self) -> SidecarClient:
         """Construct (never spawn) the challenge sidecar from settings.
@@ -3243,7 +3674,9 @@ class Ladder:
         try:
             if session is not None:
                 jar_doc = {"cookies": self.sessions.playwright_records(session),
-                           "origins": []}
+                           # Site login: a signed-in session carries its origins' localStorage.
+                           "origins": (self.sessions.playwright_origins(session)
+                                       if getattr(session, "local", False) else [])}
                 try:
                     if jar_doc["cookies"] and await client.storage_state_set(jar_doc):
                         injected = session
@@ -3345,7 +3778,20 @@ class Ladder:
             # second navigation reaching the identical dead end either.
             raise NavErrorPage(f"tier2: {nav_err}")
 
-        if self._sidecar_refused(res) or (
+        if res.get("bot_detected") and self._bot_walled(res):
+            # The browser sidecar judged the page a challenge wall. It has
+            # already spent its own escalations on it and now answers every
+            # navigation to this host -- the origin included -- from its
+            # negative cache for minutes, with no page. So no warm-up here:
+            # the wall is reported as one (below).
+            self._bump("tier2_bot_wall")
+        elif await self._challenge_cleared(client, url, res):
+            # The first document was the vendor's challenge (403) and the
+            # browser then solved it: the reply holds the real page under
+            # the challenge's status. No warm-up, no second navigation.
+            res = {**res, "status": 200}
+            self._bump("tier2_challenge_cleared")
+        elif self._sidecar_refused(res) or (
                 getattr(self.s, "tier2_warmup_on_wall", False) and self._wall_page(res)):
             origin = self._origin_of(url)
             if origin and origin != url:
@@ -3380,9 +3826,22 @@ class Ladder:
         env_low = {str(k).lower(): str(v) for k, v in env_headers.items()}
         if self._sidecar_refused(res):
             reason = str(res.get("error") or res.get("bot_reason") or "browser_failed")
-            if res.get("bot_wall") or res.get("blocked"):
-                # Report as a real response so classify() sees the block.
-                return 403, {"x-searchio-sidecar": reason}, reason, "text/html", url
+            if reason == "browser_crash":
+                # The sidecar's browser died under this navigation. That says
+                # nothing about the site or the identity.
+                raise TransientError("tier2: browser_crash")
+            if self._bot_walled(res):
+                # Report as a real response so classify() sees the block. The
+                # challenge page rides along when the sidecar kept it, so the
+                # vendor can be named; a reply from the sidecar's negative
+                # cache has no page, only the reason.
+                status = int(res.get("status") or 0)
+                wall = str(res.get("html") or res.get("text") or "") or reason
+                if len(wall) > 65536:
+                    wall = reason
+                return (status if status in (401, 403, 429, 503) else 403,
+                        {**env_low, "content-type": "text/html", "x-searchio-sidecar": reason},
+                        wall, "text/html", url)
             status = int(res.get("status") or 0)
             if status in (401, 403, 429) or status >= 500:
                 # The verb ran; the site said no. Surface the real status so
@@ -3443,13 +3902,69 @@ class Ladder:
         )
 
     @staticmethod
+    def _bot_walled(res: dict) -> bool:
+        """Whether the sidecar itself judged its reply a bot wall.
+
+        The patchright script answers a wall with ``ok: true`` and
+        ``bot_detected: true`` (``bot_reason`` says why). When the page is a
+        challenge and nothing else it also stops visiting that host for
+        minutes and answers from that negative cache: ``html: ""``,
+        ``bot_reason: "domain_blocked:<host>"``, no status. Read as a page,
+        that reply was "200, empty" -- found live on crunchbase.com warm
+        sessions (2026-12-04): the identity Cloudflare refused was released
+        as ``pass``, no other identity was tried, and its next reads of the
+        host came back empty in 0 s.
+
+        ``bot_content_usable`` is the script's own exception: a wall marker
+        on a page that still rendered real content (a captcha widget in a
+        login modal). That reply is a page. A crashed browser
+        (``block_class: page``) is not a wall either.
+        """
+        if res.get("bot_wall") or res.get("blocked"):
+            return True
+        return bool(res.get("bot_detected") and not res.get("bot_content_usable")
+                    and res.get("block_class") != "page"
+                    and str(res.get("bot_reason") or "") != "browser_crash")
+
+    async def _challenge_cleared(self, client: SidecarClient, url: str, res: dict) -> bool:
+        """tier2_cleared_challenge: a refusing status over a page the browser
+        actually reached.
+
+        Cloudflare's managed challenge answers the first document with 403,
+        runs in the page, and then loads the real page in its place. The
+        sidecar reports the FIRST response's status, so the reply is "403"
+        with the real page in it (live: a 1.2 MB crunchbase profile, 14 s).
+        Read as a refusal it bought an origin visit and a second navigation,
+        30 s more for the same page. Accepted only on all of: the script saw
+        no wall and judged the page structurally whole, the page classifies
+        as content, and the browser now holds ``cf_clearance`` for the host
+        -- the cookie Cloudflare issues when a challenge is solved.
+        """
+        if not getattr(self.s, "tier2_cleared_challenge", False):
+            return False
+        if not isinstance(res, dict) or not res.get("ok") or res.get("bot_detected"):
+            return False
+        if int(res.get("status") or 0) not in (403, 503) or res.get("integrity") != "ok":
+            return False
+        body = str(res.get("html") or "")
+        if len(body) < 4096 or not classify(200, {}, body, min_text=self.s.min_text_chars).ok:
+            return False
+        try:
+            jar = await client.cookies()
+        except Exception:  # noqa: BLE001 -- no jar, no shortcut
+            return False
+        return "cf_clearance" in relevant_cookies(jar, domain_of(url))
+
+    @staticmethod
     def _sidecar_refused(res: dict) -> bool:
         """Whether a sidecar reply is a refusal rather than a page.
 
         A 4xx carried in an ``ok: true`` envelope still counts: the verb ran
         fine, the *site* said no, and only the status distinguishes them.
         """
-        if not res.get("ok") or res.get("bot_wall") or res.get("blocked"):
+        if not res.get("ok") or Ladder._bot_walled(res):
+            return True
+        if str(res.get("bot_reason") or "") == "browser_crash":
             return True
         status = int(res.get("status") or 200)
         return status in (401, 403, 429) or status >= 500

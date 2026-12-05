@@ -6,6 +6,8 @@ development, which is why they are the ones worth keeping.
 
 from __future__ import annotations
 
+import pytest
+
 from searchio.net.blocks import classify, identify_vendor, visible_text
 
 HTML = "text/html"
@@ -287,3 +289,265 @@ class TestEdgeReferencePages:
     def test_an_ordinary_reference_number_is_not(self):
         body = "<html><body><p>Order confirmed. Reference #12345. Thanks!</p></body></html>"
         assert classify(200, {"content-type": "text/html"}, body).reason != "edge_ref"
+
+
+class TestVendorWallsFoundLive:
+    """Two walls the classifier misread on 2026-12-04, so no other identity
+    was ever tried: zillow.com (PerimeterX) and reuters.com (DataDome)."""
+
+    PX_PAGE = ('<!DOCTYPE html><html><head><meta name="description" content="px-captcha">'
+               "<title>Access to this page has been denied</title></head><body><script>"
+               "window._pxAppId = 'PXHYx10rg3'; var pxCaptchaSrc = '/HYx10rg3/captcha/captcha.js';"
+               "</script>" + "<!-- pad -->" * 400 + "</body></html>")
+    DD_PAGE = ('<html lang="en"><head><title>reuters.com</title></head><body style="margin:0">'
+               '<p id="cmsg">Please enable JS and disable any ad blocker</p>'
+               "<script>var dd={'rt':'i','cid':'AHrl','host':'geo.captcha-delivery.com'}</script>"
+               '<script src="https://ct.captcha-delivery.com/i.js"></script></body></html>')
+
+    def test_a_perimeterx_403_is_named_by_its_header(self):
+        v = classify(403, {"x-px-blocked": "1", "content-type": "text/html"}, "<html>denied</html>")
+        assert (v.blocked, v.vendor, v.reason) == (True, "perimeterx", "http_403")
+
+    def test_a_perimeterx_captcha_page_is_named_by_its_markup(self):
+        assert 4000 < len(self.PX_PAGE) < 16000
+        v = classify(403, {"content-type": "text/html"}, self.PX_PAGE)
+        assert (v.blocked, v.vendor) == (True, "perimeterx")
+
+    def test_a_datadome_401_is_a_wall_not_a_login(self):
+        v = classify(401, {"x-datadome": "protected", "x-dd-b": "3",
+                           "set-cookie": "datadome=abc", "content-type": "text/html"}, self.DD_PAGE)
+        assert (v.ok, v.blocked, v.vendor, v.reason) == (False, True, "datadome", "http_401_challenge")
+
+    def test_the_401_wall_is_named_from_the_body_alone(self):
+        v = classify(401, {"content-type": "text/html"}, self.DD_PAGE)
+        assert (v.blocked, v.vendor) == (True, "datadome")
+
+    @pytest.mark.parametrize("headers,body", [
+        ({"www-authenticate": "Basic realm=x"}, "<html><h1>Unauthorized</h1></html>"),
+        # A protected site's own login answer: the vendor is there, no wall is.
+        ({"x-datadome": "protected", "content-type": "application/json"}, '{"error":"login required"}'),
+        ({"set-cookie": "__cf_bm=1"}, "<html><title>Sign in</title><form>password</form></html>"),
+    ])
+    def test_a_real_401_is_still_a_login(self, headers, body):
+        v = classify(401, headers, body)
+        assert (v.blocked, v.reason) == (False, "auth_required_401")
+
+    def test_a_big_page_that_mentions_the_vendor_is_not_named(self):
+        v = classify(403, {"content-type": "text/html"}, "<html>" + "px-captcha docs " * 2000 + "</html>")
+        assert v.vendor is None
+
+
+# ── walls found by the 90-site cheap-tier sweep (2026-12-04) ─────────────────
+# Each body is a small copy of the shape the site answered with.
+
+AKAMAI_403 = (
+    "<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>\n"
+    'You don\'t have permission to access "http&#58;&#47;&#47;www&#46;shop&#46;example&#47;" on this server.<P>\n'
+    "Reference&#32;&#35;18&#46;ea3dd717&#46;1796438161&#46;4b4e3045\n"
+    "<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46;net&#47;18&#46;ea3dd717&#46;1796438161&#46;4b4e3045</P>\n"
+    "</BODY>\n</HTML>\n")
+
+AKAMAI_BEHAVIORAL = (
+    '<!DOCTYPE html><html><body><script type="text/javascript" src="/6-VK20X1/bzb9rD/Zy81Ag?v=1&amp;t=113206406">'
+    '</script><div id="sec-if-cpt-container" role="main" style="display: none"><div class="behavioral-content">'
+    '<div id="sec-bc-text-container"></div><div class="scf-akamai-logo-sec-abc">'
+    '<p class="scf-akamai-protected-by">Powered and protected by</p>'
+    '<img src="https://www.akamai.com/site/ko/images/logo/akamai-logo1.svg" alt="Akamai">'
+    '<div class="akamai-privacy"><a href="https://www.akamai.com/privacy">Privacy</a></div></div></div></div>'
+    "<script>(function(){var chlgeId='';})();</script></body></html>" + " " * 600)
+
+AKAMAI_CRYPTO = (
+    '<!DOCTYPE html><html lang="en"><head><title>Challenge Validation</title>'
+    '<script type="text/javascript">function cp_clge_done(){location.reload(true);}</script></head><body>'
+    '<div class="sec-container"><div id="sec-if-container"><iframe title="Challenge Content" id="sec-cpt-if" '
+    'provider="crypto" class="crypto" challenge="eyJ0b2tlbiI6IkFBUUFBQUFP" data-duration=5 src="/tBCg/IDQp">'
+    "</iframe></div></div></body></html>")
+
+AWS_WAF_CHALLENGE = (
+    '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title></title>'
+    '<script type="text/javascript">window.awsWafCookieDomainList = [];'
+    'window.gokuProps = {"key":"AQIDAHjcYu","iv":"grApZgE4","context":"YyDMwPPSKhw"};</script>'
+    '<script src="https://7ef1a1ef43ff.us-east-1.token.awswaf.com/7ef1/challenge.js"></script></head>'
+    '<body><div id="challenge-container"></div><noscript><h1>JavaScript is disabled</h1>'
+    "In order to continue, we need to verify that you're not a robot.</noscript></body></html>")
+
+KASADA_429 = (
+    "<!DOCTYPE html><html><head></head><body><script>window.KPSDK={};KPSDK.now=Date.now.bind(Date);"
+    'KPSDK.start=KPSDK.now();</script><script src="/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39/'
+    'ips.js?KP_UIDz=0z22P8GcEQ&amp;x-kpsdk-im=AAIEEwmhy"></script></body></html>')
+
+PX_429 = (
+    '<!DOCTYPE html><html lang="en"><head><title>Access to this page has been denied</title>'
+    "<script>window._pxAppId = 'PX3Vk96I6i';window._pxJsClientSrc = '/3Vk96I6i/init.js';</script></head>"
+    '<body><div class="px-captcha-container"><div id="px-captcha"></div></div></body></html>')
+
+BOT_OR_NOT_429 = (
+    "<!DOCTYPE html><html><head><title>Bot or Not?</title><script>"
+    + "var cfg={\"recaptchaSiteKey\":\"6Lc\",\"app\":\"captcha-pwa\"};" * 40
+    + "</script></head><body><h1>Show us your human side...</h1>"
+    "<p>We can&#x27;t tell if you&#x27;re a human or a bot.</p><div id=\"captcha-box\"></div></body></html>")
+
+AMAZON_503 = (
+    "<!--\n        To discuss automated access to Amazon data please contact api-services-support@amazon.com.\n-->\n"
+    "<!doctype html><html><head><title>Sorry! Something went wrong!</title></head><body>"
+    '<a href="/ref=cs_503_logo"><img src="https://images-na.ssl-images-amazon.com/images/G/01/error/logo._TTD_.png" '
+    'alt="Amazon.com"></a></body></html>')
+
+F5_INTERSTITIAL = (
+    "<html><head><style>html, body {margin: 0;}</style></head><body><script>window['istlWasHere'] = true; "
+    "(function(z,X,N,y){var lr={},lA={};" + "lr[z]=X;" * 400 + "})();</script></body></html>")
+
+
+class TestSweepWalls:
+    # -- an unsigned 403 that Akamai's edge wrote ----------------------------
+    def test_akamai_edge_403_is_named_from_the_server_header(self):
+        v = classify(403, {"server": "AkamaiGHost", "content-type": HTML},
+                     page("<title>Error Page</title>Oops!! Something went wrong."))
+        assert v.blocked and v.vendor == "akamai" and v.reason == "http_403"
+
+    def test_akamai_edge_403_is_named_from_its_entity_encoded_reference(self):
+        v = classify(403, {"content-type": HTML, "mime-version": "1.0"}, AKAMAI_403)
+        assert v.blocked and v.vendor == "akamai"
+
+    def test_a_bare_403_stays_unsigned(self):
+        v = classify(403, {"content-type": HTML, "server": "Varnish"},
+                     page("<title>403 Forbidden</title><h1>Forbidden</h1>"))
+        assert v.blocked and v.vendor is None
+
+    def test_an_akamai_served_page_is_still_a_page(self):
+        v = classify(200, {"server": "AkamaiGHost", "content-type": HTML}, page(prose()))
+        assert v.ok
+
+    def test_an_akamai_fronted_outage_is_not_a_challenge(self):
+        v = classify(503, {"server": "AkamaiGHost", "content-type": HTML},
+                     page("<h1>Service Unavailable</h1>"))
+        assert not v.blocked and v.reason == "http_503"
+
+    # -- Akamai Bot Manager's 200 challenge pages ----------------------------
+    def test_akamai_behavioral_challenge_is_a_wall_not_a_thin_page(self):
+        v = classify(200, {"content-type": HTML}, AKAMAI_BEHAVIORAL)
+        assert v.blocked and v.vendor == "akamai" and v.reason == "widget:sec-if-cpt-container"
+        assert visible_text(AKAMAI_BEHAVIORAL) == "Powered and protected by Privacy"
+
+    def test_akamai_proof_of_work_challenge_is_a_wall(self):
+        v = classify(200, {"content-type": HTML, "set-cookie": "sec_cpt=x; _abck=y"}, AKAMAI_CRYPTO)
+        assert v.blocked and v.vendor == "akamai" and v.reason == "widget:sec-cpt-if"
+
+    def test_a_real_page_that_mentions_the_challenge_ids_is_a_page(self):
+        body = page(prose(40) + "<code>sec-if-cpt-container</code> <code>sec-cpt-if</code> "
+                    "<code>window.gokuProps</code> <code>istlWasHere</code>")
+        assert classify(200, {"content-type": HTML}, body).ok
+
+    # -- AWS WAF -------------------------------------------------------------
+    def test_aws_waf_challenge_page_is_a_wall(self):
+        v = classify(202, {"content-type": HTML, "server": "CloudFront"}, AWS_WAF_CHALLENGE)
+        assert v.blocked and v.vendor == "awswaf" and v.reason.startswith("widget:")
+
+    @pytest.mark.parametrize("status,action", [(202, "challenge"), (405, "captcha")])
+    def test_aws_waf_states_its_action_in_a_header(self, status, action):
+        v = classify(status, {"content-type": HTML, "x-amzn-waf-action": action}, "<html></html>")
+        assert v.blocked and v.vendor == "awswaf" and v.reason == f"waf_action:{action}"
+
+    def test_an_empty_202_without_the_waf_is_just_empty(self):
+        v = classify(202, {"content-type": HTML}, "<html><head><title></title></head><body></body></html>")
+        assert not v.blocked and v.reason.startswith("too_thin")
+
+    # -- a 429 that is a challenge, not a throttle ---------------------------
+    def test_kasada_429_is_a_wall(self):
+        v = classify(429, {"content-type": HTML, "x-kpsdk-ct": "0z22P8Gc", "x-kpsdk-r": "1-AA"}, KASADA_429)
+        assert v.blocked and v.vendor == "kasada" and v.reason == "http_429_challenge"
+
+    def test_kasada_429_is_named_from_the_body_alone(self):
+        v = classify(429, {"content-type": HTML}, KASADA_429)
+        assert v.blocked and v.vendor == "kasada"
+
+    def test_perimeterx_429_captcha_is_a_wall(self):
+        v = classify(429, {"content-type": HTML, "set-cookie": "_pxhd=abc; Path=/"}, PX_429)
+        assert v.blocked and v.vendor == "perimeterx" and v.reason == "http_429_challenge"
+
+    def test_akamai_fronted_captcha_429_is_a_wall_at_any_size(self):
+        assert len(BOT_OR_NOT_429) > 2000
+        v = classify(429, {"content-type": HTML, "set-cookie": "_abck=x; bm_sz=y"}, BOT_OR_NOT_429)
+        assert v.blocked and v.vendor == "akamai" and v.reason == "http_429_challenge"
+
+    def test_a_throttle_behind_a_cdn_is_still_a_throttle(self):
+        for headers in ({"server": "cloudflare", "cf-ray": "8a1b-SEA", "retry-after": "30"},
+                        {"set-cookie": "_abck=x"}, {"x-kpsdk-ct": "tok"}, {}):
+            v = classify(429, {"content-type": HTML, **headers},
+                         page("<title>Too Many Requests</title><h1>429 Too Many Requests</h1>"
+                              "<p>You have sent too many requests. Please slow down and retry later.</p>"))
+            assert not v.blocked and v.reason == "http_429", headers
+
+    def test_cloudflare_rate_limit_notice_is_a_throttle(self):
+        # Error 1015: the vendor is named and the title says "Access denied",
+        # but nothing on the page can be solved.
+        body = ("<html><head><title>Access denied | shop.example used Cloudflare to restrict access</title>"
+                "<script>var captchaFallback=false;</script></head><body><h1>Error 1015</h1>"
+                "<h2>You are being rate limited</h2><p>The owner of this website has banned you "
+                "temporarily from accessing this website.</p><p>Ray ID: 8a1b2c3d4e5f</p></body></html>")
+        v = classify(429, {"content-type": HTML, "server": "cloudflare", "cf-ray": "8a1b-SEA"}, body)
+        assert not v.blocked and v.reason == "http_429" and v.vendor == "cloudflare"
+
+    def test_a_challenge_title_alone_does_not_make_a_429_a_wall(self):
+        v = classify(429, {"content-type": HTML, "server": "cloudflare"},
+                     "<html><head><title>Just a moment...</title></head></html>")
+        assert not v.blocked and v.reason == "http_429"
+
+    def test_a_wordy_429_that_mentions_captcha_is_a_throttle(self):
+        body = page("<h1>Rate limit exceeded</h1>" + prose(30) + " Solving a captcha will not help.")
+        v = classify(429, {"content-type": HTML, "set-cookie": "_abck=x"}, body)
+        assert not v.blocked and v.reason == "http_429"
+
+    def test_a_kasada_protected_page_is_a_page(self):
+        body = page(prose() + '<script src="/149e9513/ips.js"></script><script>window.KPSDK={}</script>')
+        v = classify(200, {"content-type": HTML, "x-kpsdk-ct": "tok", "x-kpsdk-r": "1-AA"}, body)
+        assert v.ok
+
+    # -- amazon.com's robot page ---------------------------------------------
+    def test_amazon_robot_503_is_a_wall(self):
+        v = classify(503, {"content-type": HTML, "server": "Server"}, AMAZON_503)
+        assert v.blocked and v.vendor == "amazon" and v.reason == "http_503_challenge"
+
+    def test_amazon_robot_page_served_200_is_a_wall(self):
+        v = classify(200, {"content-type": HTML}, AMAZON_503.replace("Sorry! Something went wrong!", "Amazon.com"))
+        assert v.blocked and v.vendor == "amazon"
+
+    def test_a_plain_503_is_an_outage(self):
+        v = classify(503, {"content-type": HTML}, page("<title>Sorry! Something went wrong!</title>"))
+        assert not v.blocked and v.reason == "http_503"
+
+    # -- F5 (Shape) interstitial ---------------------------------------------
+    def test_f5_interstitial_is_a_wall(self):
+        v = classify(200, {"content-type": HTML}, F5_INTERSTITIAL)
+        assert v.blocked and v.vendor == "f5" and v.text_len == 0
+
+    # -- names only ----------------------------------------------------------
+    def test_new_vendor_names(self):
+        assert identify_vendor({"x-kpsdk-ct": "t"}) == "kasada"
+        assert identify_vendor({"set-cookie": "KP_UIDz=abc; Path=/"}) == "kasada"
+        assert identify_vendor({"x-amzn-waf-action": "challenge"}) == "awswaf"
+        assert identify_vendor({"set-cookie": "aws-waf-token=abc"}) == "awswaf"
+        assert identify_vendor({"server": "AkamaiNetStorage"}) == "akamai"
+        assert identify_vendor({"server": "nginx", "akamai-grn": "0.1.2.3"}) is None
+
+    # -- a branded Cloudflare challenge read through a browser ----------------
+    BRANDED_CF = ('<!doctype html><html lang="en"><head><title>One moment, please…</title>'
+                  '<meta http-equiv="refresh" content="360"></head><body><div class="wrapper">'
+                  "<h1>One moment, please…</h1><p>We must verify your session before you can proceed</p>"
+                  '<p>Need help? Contact our <a href="/support">support team</a>.</p>'
+                  "<p>Ray ID: a64faf361aedb097</p></div></body></html>" + " " * 600)
+
+    def test_branded_cloudflare_challenge_under_a_200_is_a_wall(self):
+        assert len(visible_text(self.BRANDED_CF)) >= 120  # long enough to have read as a page
+        v = classify(200, {"content-type": HTML}, self.BRANDED_CF)
+        assert v.blocked and v.reason.startswith("marker:we must verify your session")
+
+    def test_an_article_quoting_that_sentence_is_a_page(self):
+        body = page(prose(40) + " The page said: We must verify your session before you can proceed.")
+        assert classify(200, {"content-type": HTML}, body).ok
+
+    def test_cloudflare_is_named_from_a_small_challenge_body(self):
+        body = ("<html><head><title>Just a moment...</title></head><body>"
+                "<script>window._cf_chl_opt={cvId:'3'};</script></body></html>")
+        v = classify(403, {"content-type": HTML}, body)
+        assert v.blocked and v.vendor == "cloudflare"

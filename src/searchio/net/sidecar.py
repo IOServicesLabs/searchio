@@ -327,6 +327,7 @@ class SidecarClient:
         autostart: bool = True,
         boot_timeout_s: float = 120.0,
         request_timeout_s: float = 90.0,
+        env: dict[str, str] | None = None,
     ) -> None:
         self.url = url.rstrip("/")
         self.script = Path(script) if script else None
@@ -337,6 +338,9 @@ class SidecarClient:
         self.token = token
         self.python = python
         self.proxy = proxy
+        # Extra env for a spawned patchright sidecar (the warm pool's per-identity
+        # profile selection); an empty value removes the variable.
+        self.env = dict(env or {})
         self._resolved_python = ""
         self.autostart = autostart
         self.boot_timeout_s = boot_timeout_s
@@ -492,6 +496,11 @@ class SidecarClient:
             env["SWARM_BROWSER_PROXY"] = self.proxy
         # The sidecar imports _sidecar_kernel from its own directory.
         env["PYTHONPATH"] = str(script.parent) + os.pathsep + env.get("PYTHONPATH", "")
+        for k, v in self.env.items():
+            if v:
+                env[k] = v
+            else:
+                env.pop(k, None)
 
         exe = await asyncio.to_thread(self._interpreter)
         # Keep stderr. A dead sidecar reported only as "exit code 2" is

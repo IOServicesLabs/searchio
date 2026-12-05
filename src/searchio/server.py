@@ -37,18 +37,22 @@ async def lifespan(app: FastAPI):
     # Background, not awaited: the server is up at once and the first
     # request finds the ladder warm (or warming).
     warm = asyncio.ensure_future(_engine.warmup()) if _engine.s.warmup_on_start else None
+    # The warm session pool keeps itself full in the background for as long
+    # as the server lives, whether or not the ladder warm-up is on.
+    pool = asyncio.ensure_future(_engine.start_pool())
     try:
         yield
     finally:
-        if warm is not None and not warm.done():
-            warm.cancel()
+        for task in (warm, pool, *_pool_jobs):
+            if task is not None and not task.done():
+                task.cancel()
         await _engine.close()
         _engine = None
 
 
 app = FastAPI(
     title="searchio",
-    version="0.1.0",
+    version="0.3.0",
     description="LLM-assisted search over a blocking-resistant acquisition ladder.",
     lifespan=lifespan,
 )
@@ -315,6 +319,56 @@ async def transcript(
     return t.model_dump()
 
 
+class DeepSearchRequest(BaseModel):
+    #: A listing search URL, or ``site`` + ``query`` for a site with a builder.
+    url: str = Field("", max_length=8192)
+    site: str = Field("", max_length=200)
+    query: dict[str, Any] | None = None
+    max_pages: int = Field(3, ge=1, le=20)
+    max_rows: int = Field(60, ge=1, le=500)
+    detail: int = Field(3, ge=0, le=10)
+    sort: str = Field("price", pattern=r"^(price|rating|relevance)$")
+    render: bool | None = None
+    #: Rows as one text line each (what a model reads) instead of objects.
+    compact: bool = False
+
+
+@app.post("/deep")
+async def deep(req: DeepSearchRequest) -> dict:
+    """Deep search: page a listing search, verify its filters against the
+    page's own state, open the top rows' pages, return the rows ranked.
+
+    A site with no query builder (and no ``url``) answers 200 with
+    ``ok: false, error: no_builder`` and what to do instead: that is an
+    answer the caller acts on, not a failure of the request."""
+    if not req.url.strip() and not req.site.strip():
+        raise HTTPException(422, "give a url, or a site and a query")
+    eng = engine()
+    try:
+        res = await eng.deep_search(
+            req.url.strip(), site=req.site.strip(), query=req.query,
+            max_pages=req.max_pages, max_rows=req.max_rows, detail=req.detail,
+            sort=req.sort, render=req.render)
+    except (SearchioError, ValidationError) as exc:
+        raise _http_error(exc) from exc
+    if req.compact:
+        from .deepsearch import compact
+
+        return compact(res)
+    return res
+
+
+@app.get("/deep/url")
+async def deep_url(request: Request, site: str = QueryParam(..., min_length=1, max_length=200)) -> dict:
+    """The search URL a builder makes from the other query parameters
+    (place, checkin, checkout, guests, max_price, ...); nothing is fetched."""
+    query = {k: v for k, v in request.query_params.items() if k != "site"}
+    try:
+        return engine().search_url(site.strip(), query)
+    except (SearchioError, ValidationError) as exc:
+        raise _http_error(exc) from exc
+
+
 @app.post("/research")
 async def research(req: ResearchRequest, request: Request) -> dict:
     eng = engine()
@@ -405,3 +459,212 @@ async def stats() -> dict:
             for p in eng.ladder.profiles.all()[:50]
         ],
     }
+
+
+# ── warm session pool ────────────────────────────────────────────────────────
+
+#: Warm runs started by POST /pool/warm, held so they are not collected.
+_pool_jobs: set[asyncio.Task] = set()
+
+
+@app.get("/pool")
+async def pool() -> dict:
+    """The warm session pool: counts and per-session age, use, reputation."""
+    return engine().pool_status()
+
+
+@app.post("/pool/warm")
+async def pool_warm(
+    count: int = QueryParam(1, ge=1, le=8, description="New sessions to create and warm."),
+    mode: str = QueryParam("", max_length=8, pattern=r"^(quick|full)?$"),
+    wait: bool = QueryParam(False, description="Hold the request until the warm ends."),
+) -> dict:
+    """Create and warm sessions now. A warm is a minute or more of real
+    browsing per session, so the default answers at once and warms in the
+    background; ``GET /pool`` shows the sessions arrive."""
+    eng = engine()
+    if eng.ladder.warmpool is None:
+        raise HTTPException(409, "the warm pool is off: set SEARCHIO_WARM_POOL_SIZE above 0")
+    if wait:
+        try:
+            reports = await eng.pool_warm(count, mode=mode)
+        except SearchioError as exc:
+            raise _http_error(exc) from exc
+        return {"warmed": reports, **eng.pool_status()}
+    job = asyncio.ensure_future(eng.pool_warm(count, mode=mode))
+    _pool_jobs.add(job)
+    job.add_done_callback(_pool_job_done)
+    return {"scheduled": count, **eng.pool_status()}
+
+
+def _pool_job_done(job: asyncio.Task) -> None:
+    _pool_jobs.discard(job)
+    if not job.cancelled():
+        job.exception()  # a failed warm is in the pool's last_error; never "unretrieved"
+
+
+# ── forms ────────────────────────────────────────────────────────────────────
+
+class FormInspectRequest(BaseModel):
+    url: str = Field("", max_length=4096)
+    tab: str = Field("", max_length=64)
+    form: str = Field("", max_length=200)
+    warm: bool = False
+
+
+class FormFillRequest(BaseModel):
+    #: field -> value, or a list of {"field": ..., "value": ...} pairs.
+    fields: dict[str, Any] | list[dict[str, Any]]
+    url: str = Field("", max_length=4096)
+    tab: str = Field("", max_length=64)
+    form: str = Field("", max_length=200)
+    submit: bool = False
+    submit_ref: str = Field("", max_length=64)
+    mode: str = Field("", pattern=r"^(fast|human)?$")
+    warm: bool = False
+    wait_ms: int = Field(5000, ge=0, le=60_000)
+    expect: dict[str, Any] | None = None
+
+
+class FormBatchRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=4096)
+    records: list[dict[str, Any] | list[dict[str, Any]]] = Field(..., min_length=1, max_length=50)
+    form: str = Field("", max_length=200)
+    submit: bool = True
+    mode: str = Field("", pattern=r"^(fast|human)?$")
+    warm: bool = False
+    wait_ms: int = Field(5000, ge=0, le=60_000)
+    expect: dict[str, Any] | None = None
+    stop_on_error: bool = True
+
+
+class FormCloseRequest(BaseModel):
+    tab: str = Field(..., min_length=1, max_length=64)
+
+
+def _forms_engine() -> Engine:
+    """The engine, for a form route. Form routes exist only when the operator
+    turned them on: a server that submits forms for any caller is an abuse
+    path, so the default answers 403 and names the switch."""
+    eng = engine()
+    if not getattr(eng.s, "forms_enabled", False):
+        raise HTTPException(403, "form routes are off: set SEARCHIO_FORMS_ENABLED=1")
+    return eng
+
+
+async def _form_call(coro) -> dict:
+    try:
+        return await coro
+    except SearchioError as exc:
+        raise _http_error(exc) from exc
+
+
+@app.post("/form/inspect")
+async def form_inspect(req: FormInspectRequest) -> dict:
+    """List the forms on a page and every field in them."""
+    eng = _forms_engine()
+    return await _form_call(eng.form_inspect(
+        req.url.strip(), tab=req.tab.strip(), warm=req.warm, form=req.form.strip() or None))
+
+
+@app.post("/form/fill")
+async def form_fill(req: FormFillRequest) -> dict:
+    """Fill a form in one call; submit it when ``submit`` is true."""
+    eng = _forms_engine()
+    return await _form_call(eng.form_fill(
+        req.fields, url=req.url.strip(), tab=req.tab.strip(), form=req.form.strip() or None,
+        submit=req.submit, submit_ref=req.submit_ref.strip(), mode=req.mode, warm=req.warm,
+        wait_ms=req.wait_ms, expect=req.expect))
+
+
+@app.post("/form/batch")
+async def form_batch(req: FormBatchRequest) -> dict:
+    """Data entry: the same form once per record."""
+    eng = _forms_engine()
+    return await _form_call(eng.form_fill_many(
+        req.url.strip(), req.records, form=req.form.strip() or None, submit=req.submit,
+        mode=req.mode, warm=req.warm, wait_ms=req.wait_ms, expect=req.expect,
+        stop_on_error=req.stop_on_error))
+
+
+@app.post("/form/close")
+async def form_close(req: FormCloseRequest) -> dict:
+    """Close a form tab."""
+    eng = _forms_engine()
+    return await _form_call(eng.form_close(req.tab.strip()))
+
+
+# ── Site login ───────────────────────────────────────────────────────────────
+
+class LoginRequest(BaseModel):
+    #: A site name only. No route takes or returns a password.
+    site: str = Field(..., min_length=1, max_length=300)
+    by_hand: bool = False
+    force: bool = False
+
+
+@app.post("/login")
+async def login(req: LoginRequest) -> dict:
+    """Sign in to a listed site (or open the by-hand window) and save the session."""
+    try:
+        return await engine().login(req.site.strip(), by_hand=req.by_hand, force=req.force)
+    except SearchioError as exc:
+        raise _http_error(exc) from exc
+
+
+@app.get("/login/status")
+async def login_status(site: str = QueryParam("", max_length=300)) -> dict:
+    """The listed sites and the saved sessions: method, age, locked."""
+    return engine().login_status(site.strip())
+
+
+# ── Recorded flows ───────────────────────────────────────────────────────────
+
+class FlowRunRequest(BaseModel):
+    #: parameter -> value. A secret parameter that is left out is read from
+    #: SEARCHIO_FLOW_SECRET_<NAME> on the server.
+    values: dict[str, Any] = Field(default_factory=dict)
+    warm: bool = False
+    extract: bool = True
+    keep_tab: bool = False
+
+
+def _flows_engine() -> Engine:
+    """The engine, for a flow route. A replay types into a site and submits
+    its forms for the caller, so the routes are off until the operator turns
+    them on, like the form routes."""
+    eng = engine()
+    if not getattr(eng.s, "flows_enabled", False):
+        raise HTTPException(403, "flow routes are off: set SEARCHIO_FLOWS_ENABLED=1")
+    return eng
+
+
+@app.get("/flows")
+async def flows_list() -> dict:
+    """The recorded flows: name, start URL, step count, parameters."""
+    return _flows_engine().flow_list()
+
+
+@app.get("/flows/{name}")
+async def flows_show(name: str) -> dict:
+    """One flow: its parameters and its numbered steps."""
+    res = _flows_engine().flow_show(name)
+    if not res.get("ok"):
+        raise HTTPException(404, str(res.get("error") or "no such flow"))
+    return res
+
+
+@app.post("/flows/{name}/run")
+async def flows_run(name: str, req: FlowRunRequest | None = None) -> dict:
+    """Replay a flow with the given values. A run that stops is a 200 with
+    ``ok: false``, the failing step and what the page showed."""
+    eng = _flows_engine()
+    req = req or FlowRunRequest()
+    try:
+        res = await eng.flow_run(name, req.values, warm=req.warm, extract=req.extract,
+                                 keep_tab=req.keep_tab)
+    except SearchioError as exc:
+        raise _http_error(exc) from exc
+    if res.get("reason") == "not_found":
+        raise HTTPException(404, str(res.get("error") or "no such flow"))
+    return res

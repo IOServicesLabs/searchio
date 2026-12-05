@@ -12,12 +12,13 @@ services:
     tty: false
     volumes:
       - searchio-state:/root/.searchio
-      # The challenge tier (a real, headed Chromium) needs SwarmIO's browser
-      # sidecar script, which is not baked into the image. Mount its directory
-      # and SEARCHIO_SIDECAR_SCRIPT below picks it up:
+      # The browser sidecar script is in the image (see the Dockerfile). An
+      # image built without access to it can mount one instead:
       # - ~/.searchio/swarm-sidecar:/opt/swarm-sidecar:ro
     environment:
-      # SEARCHIO_SIDECAR_SCRIPT: /opt/swarm-sidecar/browser_sidecar.py
+      # The warm session pool: five browser profiles kept in the state volume,
+      # filled in the background by the server. 0 turns it off.
+      # SEARCHIO_WARM_POOL_SIZE: "5"
       # A persistent identity profile in the state volume, seedable once:
       # SWARM_BROWSER_IDENTITY_DIR: /root/.searchio/identity-profile
       # Optional keys — the ladder degrades gracefully without them, and
@@ -25,9 +26,17 @@ services:
       # SearXNG-style direct engines + the engine sidecar work keyless.
       SEARCHIO_PROXY: ""            # http://user:pass@host:port when needed
       SEARCHIO_BROWSER_PROXY: ""
+      # Optional encrypted login store. Generate with `searchio login key` and
+      # inject the value from a secret manager, never from a committed file.
+      # SEARCHIO_LOGIN_KEY: ${SEARCHIO_LOGIN_KEY:?set SEARCHIO_LOGIN_KEY}
     # Chromium in a container cannot use the user-namespace sandbox; the
     # sidecar adds --no-sandbox itself when it detects this.
     shm_size: "1gb"
+    # Two sessions warm at a time, each a Chromium with a few tabs.
+    mem_limit: "4g"
+    # Time for the server to close its browsers; they write their cookies
+    # to the profiles in the volume as they close.
+    stop_grace_period: 60s
 
 volumes:
   searchio-state:

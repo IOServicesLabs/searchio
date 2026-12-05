@@ -118,6 +118,11 @@ async def request_human_login(
                     break
             except asyncio.TimeoutError:
                 pass  # the deadline check below reports it
+            except LoginHandoffError:
+                # The driver's own verdict (the person closed the window) is
+                # final: waiting out the deadline on a window that is gone
+                # helps nobody.
+                raise
             except Exception:
                 # A probe that hiccups while the page navigates mid-login is
                 # not terminal — the deadline is the only timeout that bites.
@@ -273,6 +278,171 @@ class PatchrightDriver:
             if self._pw is not None:
                 pw, self._pw = self._pw, None
                 await pw.stop()
+
+
+# -- any site: the window on a sidecar browser (searchio.login) ---------------
+
+class LoginWindowClosed(LoginHandoffError):
+    """The person closed the window before a sign-in was seen."""
+
+
+def display_available(environ: Any = None) -> bool:
+    """Whether a window can be shown here. Windows and macOS sessions have a
+    desktop; anywhere else a display server must be named."""
+    import os
+    import sys
+
+    if sys.platform in ("win32", "darwin"):
+        return True
+    env = os.environ if environ is None else environ
+    return bool(str(env.get("DISPLAY") or "").strip() or str(env.get("WAYLAND_DISPLAY") or "").strip())
+
+
+#: One read of the page a sign-in is judged on. ``text`` stays in this
+#: process: it is matched against the site's probe and never returned.
+PAGE_FACTS_JS = (
+    "(() => { const vis = (el) => { try { const r = el.getBoundingClientRect();"
+    " const s = getComputedStyle(el); return r.width > 0 && r.height > 0 &&"
+    " s.visibility !== 'hidden' && s.display !== 'none'; } catch (e) { return false; } };"
+    " const q = (sel) => Array.from(document.querySelectorAll(sel)).some(vis);"
+    " return { url: location.href, ready: document.readyState, ua: navigator.userAgent,"
+    " password: q('input[type=password]'),"
+    " otp: q('input[autocomplete=\"one-time-code\"],input[name*=\"otp\" i],input[id*=\"otp\" i],"
+    "input[name*=\"totp\" i],input[id*=\"totp\" i],input[name*=\"2fa\" i],input[name*=\"mfa\" i],"
+    "input[name*=\"verification\" i]'),"
+    " text: (document.body ? (document.body.innerText || '') : '').slice(0, 6000) }; })()"
+)
+
+
+async def page_facts(client: Any, tab_id: str, *, timeout: float = 20.0) -> dict | None:
+    """``{url, ready, ua, password, otp, text}`` for the tab, or None when
+    the tab holds no page (closed, crashed, never loaded)."""
+    reply = await client.call("eval", {"tab_id": tab_id, "js": PAGE_FACTS_JS}, timeout=timeout)
+    if not isinstance(reply, dict) or reply.get("blank_page") or reply.get("ok") is False:
+        return None
+    res = reply.get("result")
+    if not isinstance(res, dict) or not isinstance(res.get("url"), str):
+        return None
+    return {"url": res["url"], "ready": str(res.get("ready") or ""), "ua": str(res.get("ua") or ""),
+            "password": res.get("password") is True, "otp": res.get("otp") is True,
+            "text": str(res.get("text") or "")}
+
+
+async def site_cookies(client: Any, site: str, *, timeout: float = 20.0) -> list[dict]:
+    """The browser's live cookies for ``site`` and its subdomains."""
+    reply = await client.call("cookies_get", {}, timeout=timeout)
+    raw = reply.get("cookies") if isinstance(reply, dict) else None
+    now = time.time()
+    out: list[dict] = []
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        if not _host_matches(str(c.get("domain") or ""), site):
+            continue
+        exp = c.get("expires")
+        if isinstance(exp, (int, float)) and 0 <= exp <= now:
+            continue
+        out.append(c)
+    return out
+
+
+class SidecarDriver:
+    """A :class:`HeadedDriver` on a sidecar browser the caller already
+    started with a visible window, for any site.
+
+    ``judge(facts, cookies)`` says whether the page is signed in. With
+    ``stable`` above 1 that answer must hold for that many polls in a row
+    (the rule for a site with no probe: one page between two login steps
+    must not count). ``done`` is the person saying "I am finished": it ends
+    the wait as soon as the site has set any cookie. A tab that holds no
+    page on two polls in a row is a closed window.
+
+    The caller owns the browser: :meth:`close` only closes the tab, so the
+    caller can still read the user agent and flush the profile.
+    """
+
+    def __init__(self, client: Any, *, site: str, judge: Any, tab_id: str = "login",
+                 stable: int = 1, done: asyncio.Event | None = None, on_open: Any = None) -> None:
+        self._client = client
+        self._site = site
+        self._judge = judge
+        self.tab_id = tab_id
+        self._stable = max(1, int(stable))
+        self._done = done
+        #: ``on_open(client, tab_id)``: started as a task once the page is
+        #: up. A test drives the visible page with it, standing in for the
+        #: person; the CLI uses it to say the window is ready.
+        self._on_open = on_open
+        self._on_open_task: asyncio.Task | None = None
+        self._hits = 0
+        self._blank = 0
+        self.user_agent = ""
+        self.last_url = ""
+
+    async def open(self, url: str) -> None:
+        kind = await self._client.backend_kind()
+        if kind != "patchright":
+            raise LoginHandoffUnavailable(
+                "the login window needs the patchright browser sidecar "
+                f"(this backend is {kind or 'not answering'})")
+        reply = await self._client.call(
+            "goto", {"tab_id": self.tab_id, "url": url, "timeout_ms": 30000}, timeout=180.0)
+        if isinstance(reply, dict) and reply.get("ok") is False and not reply.get("bot_detected"):
+            # A page that loads slowly or shows a wall is still a window a
+            # person can use; a tab with no page at all is not.
+            if await page_facts(self._client, self.tab_id) is None:
+                raise LoginHandoffError("the login page did not open")
+        if self._on_open is not None:
+            out = self._on_open(self._client, self.tab_id)
+            if asyncio.iscoroutine(out):
+                self._on_open_task = asyncio.get_running_loop().create_task(out)
+                self._on_open_task.add_done_callback(_swallow)
+
+    async def poll_logged_in(self) -> bool:
+        facts = await page_facts(self._client, self.tab_id)
+        if facts is None:
+            self._blank += 1
+            if self._blank >= 2:
+                raise LoginWindowClosed("the login window was closed before a sign-in was seen")
+            return False
+        self._blank = 0
+        self.user_agent = facts["ua"] or self.user_agent
+        self.last_url = facts["url"]
+        cookies = await site_cookies(self._client, self._site)
+        if self._done is not None and self._done.is_set():
+            if cookies:
+                return True
+            raise LoginHandoffError("the site set no cookie: there is no session to save")
+        if self._judge(facts, cookies):
+            self._hits += 1
+        else:
+            self._hits = 0
+        return self._hits >= self._stable
+
+    async def export_state(self) -> dict[str, Any]:
+        reply = await self._client.call("storage_state_get", {}, timeout=EXPORT_TIMEOUT_S)
+        state = reply.get("storage_state") if isinstance(reply, dict) else None
+        return state if isinstance(state, dict) else {}
+
+    def state_ok(self, state: dict[str, Any]) -> bool:
+        return any(_host_matches(str(c.get("domain") or ""), self._site)
+                   for c in (state.get("cookies") or []) if isinstance(c, dict))
+
+    async def close(self) -> None:
+        task, self._on_open_task = self._on_open_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        try:
+            await self._client.call("close_tab", {"tab_id": self.tab_id}, timeout=15.0)
+        except Exception:  # noqa: BLE001 -- the caller closes the browser next
+            pass
+
+
+def _swallow(task: "asyncio.Task") -> None:
+    """A finished hook task's exception is read, so it is never reported as
+    unretrieved; the hook is a convenience and decides nothing."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _host_matches(cookie_domain: str, probe_host: str) -> bool:

@@ -31,7 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .config import Settings, get_settings
-from .errors import ProviderError
+from .errors import ConfigError, ProviderError
 from .models import Doc, Item, Query, ResearchResult
 from .net.ladder import Ladder
 from .providers.base import ProviderContext
@@ -217,6 +217,20 @@ def _settle(t: "asyncio.Future") -> None:
         t.exception()
 
 
+def _report(obj: Any) -> dict:
+    """A warm report as a plain dict, whatever shape the pool handed back.
+    Hosts, counts and the session id: a report never holds a cookie value."""
+    if isinstance(obj, dict):
+        out = dict(obj)
+    else:
+        to_dict = getattr(obj, "to_dict", None)
+        out = dict(to_dict()) if callable(to_dict) else {"ok": bool(getattr(obj, "ok", obj))}
+    sid = getattr(obj, "session_id", "") if not isinstance(obj, dict) else ""
+    if sid and not out.get("session_id"):
+        out["session_id"] = str(sid)  # the pool stamps it on the warmer's report
+    return out
+
+
 class Engine:
     """Owns the ladder, the router, and the provider registry for a process.
 
@@ -232,6 +246,10 @@ class Engine:
         self.router = Router(self.ladder, settings=self.s, registry=self.registry)
         if self.s.prefetch_early and self.s.prefetch_top_k > 0:
             self.router.on_first_docs = self._early_prefetch
+        # ── Site login: reads of a listed site sign in again when logged out ──
+        from .login import install as _install_login
+
+        self.logins = _install_login(self)
 
     # ── fast paths ───────────────────────────────────────────────────────────
 
@@ -1055,6 +1073,37 @@ class Engine:
         wanted = lang.strip() or "en"
         return await fetch_transcript(target, languages=[wanted])
 
+    # ── deep search ──────────────────────────────────────────────────────────
+
+    async def deep_search(self, url: str = "", *, site: str = "", query: dict | None = None,
+                          max_pages: int | None = None, max_rows: int | None = None,
+                          detail: int | None = None, sort: str = "price",
+                          render: bool | None = None) -> dict:
+        """One listing search read to the bottom (see :mod:`searchio.deepsearch`).
+
+        Give a search ``url``, or a ``site`` that has a query builder
+        (``airbnb``, ``zillow``) with a structured ``query``: place, checkin,
+        checkout, guests, min_price, max_price, bedrooms, beds, baths. The
+        result list is read page by page up to ``max_pages`` / ``max_rows``
+        (rows de-duplicated), the filters are checked against the page's own
+        state, the top ``detail`` rows have their own page opened and
+        compared, and the rows come back ranked (``sort``: price | rating |
+        relevance), each with a confidence note. A site with no builder and
+        no URL gets a ``no_builder`` answer that points at the form tools,
+        never a guessed URL.
+        """
+        from .deepsearch import deep_search
+
+        return await deep_search(self, url, site=site, query=query, max_pages=max_pages,
+                                 max_rows=max_rows, detail=detail, sort=sort, render=render)
+
+    def search_url(self, site: str, query: dict | None = None) -> dict:
+        """The search URL a builder makes for ``site`` from ``query``, without
+        fetching it; ``no_builder`` for a site that has none."""
+        from .deepsearch import build_search_url
+
+        return build_search_url(site, query)
+
     # ── the swarm ────────────────────────────────────────────────────────────
 
     async def research(self, question: str, *, progress=None) -> ResearchResult:
@@ -1090,6 +1139,247 @@ class Engine:
         """
         await self.ladder.warm(list(self.WARM_ORIGINS))
 
+    # ── warm session pool ────────────────────────────────────────────────────
+
+    async def start_pool(self) -> None:
+        """Start the warm pool's background maintainer (long-lived processes).
+
+        It keeps the pool at its target size, warms idle sessions again and
+        retires old ones. A one-shot CLI run never calls this: a warm takes
+        minutes and would die with the process a second later. No-op when
+        the pool is off.
+        """
+        pool = self.ladder.warmpool
+        if pool is not None:
+            try:
+                await pool.start()
+            except Exception:  # noqa: BLE001 -- the pool is an optimization
+                pass
+
+    def pool_status(self) -> dict:
+        """The warm session pool: counts, and each session's age, use and
+        reputation. Never a cookie value or a proxy address."""
+        pool = self.ladder.warmpool
+        if pool is None:
+            return {"enabled": False, "available": False,
+                    "reason": "off: set SEARCHIO_WARM_POOL_SIZE above 0",
+                    "target": 0, "counts": {}, "sessions": []}
+        return pool.status()
+
+    async def pool_warm(self, count: int = 1, *, mode: str = "", session_id: str = "",
+                        parallel: int = 0, grow: bool = False) -> list[dict]:
+        """Warm sessions now instead of waiting for the maintainer.
+
+        ``session_id`` warms that one session again. Otherwise ``count`` new
+        sessions are made and warmed, at most ``parallel`` at a time (default
+        ``warm_pool_parallel``): each is
+        a real browser reading real sites, and a dozen cold profiles walking
+        the same sites from one address in the same minute is its own tell.
+        Returns one report per session (sites visited, walls, cookie counts).
+
+        The pool's ceiling (``warm_pool_max``) bounds what a caller can add;
+        a session past it comes back as a skipped report. ``grow`` lifts the
+        ceiling to fit ``count`` -- for the operator's own command line, never
+        for a network caller.
+        """
+        pool = self.ladder.warmpool
+        if pool is None:
+            raise ConfigError("the warm pool is off: set SEARCHIO_WARM_POOL_SIZE above 0")
+        if session_id:
+            return [_report(await pool.warm_session(session_id, mode=mode))]
+        if grow:
+            counts = pool.status().get("counts") or {}
+            usable = sum(int(counts.get(k, 0) or 0) for k in ("new", "warming", "ready", "leased"))
+            need = usable + max(1, int(count))
+            if need > max(self.s.warm_pool_max, self.s.warm_pool_size):
+                self.s.warm_pool_max = need
+        gate = asyncio.Semaphore(max(1, int(parallel) or int(self.s.warm_pool_parallel)))
+
+        async def one() -> dict:
+            async with gate:
+                return _report(await pool.warm_session(mode=mode))
+
+        n = max(1, min(int(count), 32))
+        return list(await asyncio.gather(*(one() for _ in range(n))))
+
+    async def pool_retire(self, session_id: str) -> bool:
+        """Retire one session: its browser stops and its profile is deleted."""
+        pool = self.ladder.warmpool
+        if pool is None:
+            return False
+        return bool(await pool.retire(session_id, reason="operator"))
+
+    # ── forms ────────────────────────────────────────────────────────────────
+
+    @property
+    def forms(self):
+        """The form manager (see :mod:`searchio.forms`), built on first use.
+
+        Forms run on the real browser (the patchright sidecar): the Rust
+        engine has no input path. With ``warm=True`` a call leases a warm
+        pool session instead of the shared browser.
+        """
+        fm = self.__dict__.get("_forms")
+        if fm is None:
+            from .forms import FormManager
+
+            fm = FormManager(
+                client_for=self.ladder.fidelity_sidecar,
+                pool=self.ladder.warmpool,
+                mode=self.s.forms_mode,
+                allow_domains=list(self.s.forms_allow_domains) or None,
+            )
+            self.__dict__["_forms"] = fm
+        return fm
+
+    async def form_inspect(self, url: str = "", *, tab: str = "", warm: bool = False,
+                           form: Any = None) -> dict:
+        """List the fields of the forms on a page, in one call.
+
+        Opens ``url`` in a tab that stays open (the reply names it as
+        ``tab``), or re-reads an open ``tab``. Each field carries a ``ref``
+        (``f3``), its label, type, current value, options and whether it is
+        required: everything :meth:`form_fill` needs.
+        """
+        return await self.forms.inspect(url, tab=tab, warm=warm, form=form)
+
+    async def form_fill(self, fields: Any, *, url: str = "", tab: str = "", form: Any = None,
+                        submit: bool = False, submit_ref: str = "", mode: str = "",
+                        warm: bool = False, wait_ms: int = 5000, expect: Any = None,
+                        screenshot: str = "") -> dict:
+        """Fill a form in one call, and optionally submit it.
+
+        ``fields`` maps a field to its value; a field is named by ``ref``,
+        label, name, id or placeholder. Nothing is submitted unless
+        ``submit`` is true. With ``expect`` the page after the submit is
+        checked (QA): the reply says which checks passed.
+        """
+        return await self.forms.fill(
+            fields, url=url, tab=tab, form=form, submit=submit, submit_ref=submit_ref,
+            mode=mode, warm=warm, wait_ms=wait_ms, expect=expect, screenshot=screenshot)
+
+    async def form_fill_many(self, url: str, records: list, *, form: Any = None,
+                             submit: bool = True, mode: str = "", warm: bool = False,
+                             wait_ms: int = 5000, expect: Any = None,
+                             stop_on_error: bool = True, limit: int = 50) -> dict:
+        """Data entry: open ``url`` once per record, fill it, submit it."""
+        return await self.forms.fill_many(
+            url, records, form=form, submit=submit, mode=mode, warm=warm, wait_ms=wait_ms,
+            expect=expect, stop_on_error=stop_on_error, limit=limit)
+
+    async def form_close(self, tab: str) -> dict:
+        """Close a form tab (and hand back its warm session, if it had one)."""
+        return await self.forms.close_tab(tab)
+
+    # ── Site login (searchio.login) ──────────────────────────────────────────
+
+    async def login(self, site: str, *, force: bool = False, by_hand: bool = False,
+                    timeout_s: float | None = None, cancel: Any = None, done: Any = None,
+                    on_window: Any = None) -> dict:
+        """Sign in to ``site`` and keep the session for later reads.
+
+        The scripted sign-in works only for a site the user listed
+        (``searchio login add``); any other site is refused with a pointer
+        to the window. ``by_hand=True`` opens a visible browser window where
+        a person signs in; it works for any site, and ``site`` may be a URL.
+        ``force`` signs in even when a session is saved. Returns ``{ok, site,
+        method, logged_in, session_saved, age, reason, next}``; no secret is
+        ever in it.
+        """
+        return await self.logins.login(site, force=force, by_hand=by_hand, timeout_s=timeout_s,
+                                       cancel=cancel, done=done, on_window=on_window)
+
+    def login_status(self, site: str = "") -> dict:
+        """The listed sites and the saved sessions: method, age, locked."""
+        return self.logins.status(site)
+
+    async def logout(self, site: str) -> dict:
+        """Forget a site's saved session and its browser profile."""
+        return await self.logins.logout(site)
+
+    # ── Recorded flows (searchio.recorder, searchio.flows) ───────────────────
+
+    @property
+    def flows(self):
+        """The flow manager (see :mod:`searchio.flows`), built on first use.
+
+        A flow is a list of steps a person recorded once in a visible
+        browser. It replays on the form tabs of the browser tier, so
+        ``warm=True`` and the form tools work with it.
+        """
+        fl = self.__dict__.get("_flows")
+        if fl is None:
+            from .flows import FlowManager, FlowStore, headed_sidecar
+
+            root = str(getattr(self.s, "flows_dir", "") or "") or (self.s.state_dir / "flows")
+            fl = FlowManager(
+                store=FlowStore(root),
+                forms=lambda: self.forms,
+                headed=lambda: headed_sidecar(self.s, self.s.state_dir / "flow-browser"),
+                wait_ms=int(getattr(self.s, "flows_step_wait_ms", 8000)),
+                pace=float(getattr(self.s, "flows_pace", 1.0)),
+            )
+            self.__dict__["_flows"] = fl
+        return fl
+
+    async def flow_record(self, name: str, url: str, *, keep_values: bool = False,
+                          overwrite: bool = False, description: str = "", stop: Any = None,
+                          actor: Any = None, timeout_s: float | None = None,
+                          debug_port: int = 0) -> dict:
+        """Open a visible browser at ``url`` and record what a person does.
+
+        The recording ends when the person closes the window, when ``stop``
+        (an ``asyncio.Event``) is set, or after ``timeout_s``. Passwords and
+        one-time codes are saved as ``{{password}}`` / ``{{totp}}``, never
+        as values. Returns ``{ok, name, path, steps, parameters, ended}``.
+        """
+        from .recorder import record
+
+        return await record(
+            self.flows.store, name, url, settings=self.s, keep_values=keep_values,
+            overwrite=overwrite, description=description, stop=stop, actor=actor,
+            timeout_s=float(timeout_s if timeout_s is not None
+                            else getattr(self.s, "flows_record_timeout_s", 1800.0)),
+            debug_port=debug_port)
+
+    async def flow_run(self, name: str, values: dict[str, Any] | None = None, *,
+                       warm: bool = False, visible: bool = False, extract: bool = True,
+                       keep_tab: bool = False) -> dict:
+        """Replay a recorded flow with ``values`` for its parameters.
+
+        Returns ``{ok, name, steps_run, steps_total, url, title, text/rows,
+        matched, tab?, elapsed_ms}``; a run that stops also names
+        ``failed_step``, ``reason``, what was ``expected`` and what the
+        ``page`` shows. A missing parameter is an error before the browser
+        opens. Secret values go to the page and are not in the result.
+        ``keep_tab`` leaves the page open as a form tab (``tab``).
+        """
+        return await self.flows.run(name, values, warm=warm, visible=visible, extract=extract,
+                                    keep_tab=keep_tab)
+
+    def flow_list(self) -> dict:
+        """The recorded flows: name, start URL, step count, parameters."""
+        return self.flows.list()
+
+    def flow_show(self, name: str) -> dict:
+        """One flow: its parameters and its steps, numbered from 1."""
+        return self.flows.show(name)
+
+    def flow_patch(self, name: str, step: int, *, locators: Any = None, value: Any = None,
+                   expect: Any = None, insert: Any = None, delete: bool = False) -> dict:
+        """Repair one step of a flow: new locators, value or expectation, or
+        insert a step before it, or delete it."""
+        return self.flows.patch(name, step, locators=locators, value=value, expect=expect,
+                                insert=insert, delete=delete)
+
+    def flow_delete(self, name: str) -> dict:
+        """Delete a recorded flow."""
+        return self.flows.delete(name)
+
+    def flow_rename(self, name: str, new_name: str) -> dict:
+        """Give a recorded flow another name."""
+        return self.flows.rename(name, new_name)
+
     def stats(self) -> dict:
         return {
             "ladder": self.ladder.stats(),
@@ -1107,6 +1397,27 @@ class Engine:
             self.router._holds.close()
         if getattr(self.router, "_qstore", None) is not None:
             self.router._qstore.close()
+        # Site login: a sign-in still running holds a browser of its own.
+        try:
+            await self.logins.close()
+        except Exception:  # noqa: BLE001 -- shutdown is best effort
+            pass
+        fm = self.__dict__.pop("_forms", None)
+        if fm is not None:
+            # Before the ladder: open form tabs live in its browsers, and a
+            # tab on a warm session holds a lease the pool wants back.
+            try:
+                await fm.close()
+            except Exception:  # noqa: BLE001 -- shutdown is best effort
+                pass
+        # Recorded flows: a visible replay holds a browser of its own. After
+        # the form tabs, which may be open in it.
+        fl = self.__dict__.pop("_flows", None)
+        if fl is not None:
+            try:
+                await fl.close()
+            except Exception:  # noqa: BLE001 -- shutdown is best effort
+                pass
         await self.ladder.close()
 
     async def __aenter__(self) -> "Engine":

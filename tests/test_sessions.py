@@ -161,7 +161,10 @@ class _Gate:
         if walled:
             return _FakeStreamResponse(
                 url, self.wall_status,
-                b"<html><head><title>Just a moment...</title></head></html>",
+                # A 401 here is a login page. (A 401 that carries a challenge
+                # page is a vendor wall and classifies as blocked.)
+                b"<html><head><title>Sign in</title></head></html>" if self.wall_status == 401
+                else b"<html><head><title>Just a moment...</title></head></html>",
                 {"server": "cloudflare"})
         set_cookies = []
         if has_jar and self.rotate_to:

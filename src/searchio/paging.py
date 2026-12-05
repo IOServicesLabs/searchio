@@ -8,11 +8,16 @@ being researched, and no links to follow. Three pure helpers:
 ``window``          a slice by offset, cut at a paragraph boundary
 ``focus_passages``  the paragraphs that match a query, in document order
 ``page_links``      the page's content links, absolute and de-duplicated
+
+A result list has a second kind of paging: the search's next page.
+``next_pages`` finds it from the page itself (a cursor in its embedded data,
+``rel=next``, a next link, a page parameter), for :mod:`searchio.deepsearch`.
 """
 
 from __future__ import annotations
 
 import re
+from html import unescape as html_unescape
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-']+")
@@ -156,4 +161,157 @@ def page_links(html: str, base_url: str, limit: int = 40) -> list[dict[str, str]
         take(tree.css("a[href]"))
     except Exception:  # noqa: BLE001
         return out
+    return out
+
+
+# ── the next page of a result list ───────────────────────────────────────────
+
+_CURSOR_LIST = re.compile(r"pagecursors?$|^cursors$")
+_CURSOR_NEXT = re.compile(r"^(?:nextcursor|endcursor|nextpagecursor|nextpagetoken|aftercursor|nexttoken)$")
+_CURSOR_PARAMS = ("cursor", "after", "page_token", "pageToken", "token")
+_NEXT_URL = re.compile(r"^(?:nexturl|nextpageurl|nextpagelink|nextlink|nexthref|next)$")
+_PAGE_PARAMS = ("page", "p", "pg", "pagenum", "page_number", "pagenumber", "pn", "currentpage", "paged")
+_OFFSET_PARAMS = ("offset", "start", "skip", "from", "items_offset", "first")
+_PAGE_PATH = re.compile(r"(?<=/)(?:(page[/-])(\d{1,4})|(\d{1,4})(_p))(?=/|$)")
+_LINK_NEXT = re.compile(r"""<(?:link|a)\b[^>]*\brel=["']?next["']?[^>]*>""", re.I)
+_HREF = re.compile(r"""\bhref=(?:"([^"]+)"|'([^']+)')""", re.I)
+_A_TAG = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.I | re.S)
+_NEXT_TEXT = re.compile(r"^(?:next(?: page)?|older(?: posts)?|more results|\u203a|\u00bb|>|\u2192)$", re.I)
+_NEXT_ARIA = re.compile(r"""(?:aria-label|title)=["'](?:go to )?next(?: page)?["']""", re.I)
+_TOTAL_PAGES = re.compile(r"^(?:totalpages|pagecount|numpages|lastpage|numberofpages)$")
+
+
+def _with_param(url: str, name: str, value: str) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlunsplit
+
+    u = urlsplit(url)
+    q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k != name]
+    q.append((name, value))
+    return urlunsplit((u.scheme, u.netloc, u.path, urlencode(q), ""))
+
+
+def _carry_query(url: str, target: str) -> str:
+    """``target`` with ``url``'s query. A JSON-valued parameter that holds
+    a ``pagination`` object (a query state) gets the page number the
+    target's path names, so the two do not disagree."""
+    import json
+    from urllib.parse import parse_qsl, urlencode
+
+    m = _PAGE_PATH.search(urlsplit(target).path)
+    page = int(m.group(2) or m.group(3)) if m else None
+    q = []
+    for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        if page and v[:1] == "{" and '"pagination"' in v:
+            try:
+                blob = json.loads(v)
+                blob["pagination"] = {"currentPage": page}
+                v = json.dumps(blob, separators=(",", ":"))
+            except (ValueError, TypeError):
+                pass
+        q.append((k, v))
+    return urlsplit(target)._replace(query=urlencode(q)).geturl()
+
+
+def _walk_keys(data: list) -> "list[tuple[str, object]]":
+    """(normalised key, value) for the keys of every object in the page's
+    embedded data, bounded."""
+    out, stack, seen = [], [root for _label, root in data], 0
+    while stack and seen < 200_000:
+        node = stack.pop()
+        seen += 1
+        if isinstance(node, dict):
+            for k, v in node.items():
+                out.append((re.sub(r"[^a-z0-9]", "", str(k).lower()), v))
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(node, list):
+            stack.extend(v for v in node[:300] if isinstance(v, (dict, list)))
+    return out
+
+
+def next_pages(html: str, url: str, *, data: list | None = None, rows_on_page: int = 0,
+               more_expected: bool = False) -> list[dict[str, str]]:
+    """Where the next page of a result list may be, best evidence first.
+
+    Each candidate is ``{"url", "how"}``. In order: a cursor in the page's
+    embedded data (a list of page cursors, or one next cursor), a
+    ``rel=next`` link, a next-page URL in the embedded data, a "Next" link,
+    a page or offset parameter (or path segment) already in the URL, and
+    last -- only when ``more_expected`` -- a guessed ``page=2``. A caller
+    follows the first one that adds rows it has not seen: a guess that
+    returns the same page costs one fetch and ends the paging.
+    """
+    from urllib.parse import parse_qsl
+
+    if data is None:
+        from .embedded import blobs
+
+        data = blobs(html)
+    here = urldefrag(url)[0]
+    query = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+    out: list[dict[str, str]] = []
+    seen: set[str] = {here}
+
+    def add(target: str, how: str) -> None:
+        target = urldefrag(urljoin(url, target))[0]
+        if query and not urlsplit(target).query and urlsplit(target).path != urlsplit(url).path:
+            # A next link that names only the path would leave the search's
+            # filters behind: the query goes with it.
+            target, how = _carry_query(url, target), how + ", query carried over"
+        if target.startswith(("http://", "https://")) and target not in seen:
+            seen.add(target)
+            out.append({"url": target, "how": how})
+
+    keys = _walk_keys(data) if data else []
+    param = next((p for p in _CURSOR_PARAMS if p in query), "cursor")
+    for k, v in keys:
+        if _CURSOR_LIST.search(k) and isinstance(v, list) and v and all(isinstance(c, str) for c in v):
+            cur = query.get(param)
+            at = v.index(cur) if cur in v else 0
+            if at + 1 < len(v):
+                add(_with_param(url, param, v[at + 1]), f"cursor {at + 2} of {len(v)} in page data")
+            break
+    for k, v in keys:
+        if _CURSOR_NEXT.match(k) and isinstance(v, str) and v and v != query.get(param):
+            add(_with_param(url, param, v), "next cursor in page data")
+            break
+    for m in _LINK_NEXT.finditer(html or ""):
+        h = _HREF.search(m.group(0))
+        if h:
+            add(html_unescape(h.group(1) or h.group(2)), "rel=next")
+            break
+    for k, v in keys:
+        if _NEXT_URL.match(k) and isinstance(v, str) and v.startswith(("http", "/", "?")) and len(v) < 4000:
+            add(v, "next URL in page data")
+            break
+    if html and "<a" in html:
+        for m in _A_TAG.finditer(html):
+            attrs, inner = m.group(1), m.group(2)
+            if len(inner) > 400:
+                continue
+            text = " ".join(html_unescape(re.sub(r"<[^>]+>", " ", inner)).split())
+            if _NEXT_TEXT.match(text) or _NEXT_ARIA.search(attrs):
+                h = _HREF.search(attrs)
+                if h and not (h.group(1) or h.group(2)).lower().startswith(_SKIP_SCHEMES):
+                    add(html_unescape(h.group(1) or h.group(2)), "next link")
+                    break
+    for name in _PAGE_PARAMS:
+        if query.get(name, "").isdigit():
+            add(_with_param(url, name, str(int(query[name]) + 1)), f"{name} parameter")
+            break
+    for name in _OFFSET_PARAMS:
+        if query.get(name, "").isdigit() and rows_on_page > 0:
+            add(_with_param(url, name, str(int(query[name]) + rows_on_page)), f"{name} parameter")
+            break
+    u = urlsplit(url)
+    m = _PAGE_PATH.search(u.path)
+    if m:
+        n = int(m.group(2) or m.group(3)) + 1
+        seg = f"{m.group(1)}{n}" if m.group(1) else f"{n}{m.group(4)}"
+        add(u._replace(path=u.path[:m.start()] + seg + u.path[m.end():]).geturl(), "page number in path")
+    total_pages = next((v for k, v in keys if _TOTAL_PAGES.match(k) and isinstance(v, int)
+                        and not isinstance(v, bool)), None)
+    if not out and (more_expected or (total_pages or 0) > 1) \
+            and not any(query.get(p) for p in _PAGE_PARAMS + _OFFSET_PARAMS):
+        add(_with_param(url, "page", "2"), "guessed page parameter")
     return out

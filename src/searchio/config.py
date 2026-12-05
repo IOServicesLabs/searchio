@@ -70,6 +70,39 @@ class Settings(BaseSettings):
         for n in ("lead_effort", "worker_effort"):
             if getattr(self, n).strip().lower() not in ("low", "medium", "high"):
                 problems.append(f"{n} must be low|medium|high, got {getattr(self, n)!r}")
+        for n in ("warm_pool_size", "warm_pool_max", "warm_pool_hot", "warm_pool_cooldown_s",
+                  "warm_pool_keepalive_s", "warm_pool_warm_budget_s", "warm_pool_first_ttl_s",
+                  "warm_pool_wait_s", "warm_pool_prime", "warm_pool_need_ttl_d",
+                  "warm_pool_warms_per_hour", "warm_pool_warms_per_day", "warm_pool_warm_gap_s",
+                  "warm_pool_warm_burst", "warm_pool_wall_share", "warm_pool_prime_gap_s"):
+            at_least(n, 0)
+        if self.warm_pool_burned.strip().lower() not in ("retire", "rest"):
+            problems.append(f"warm_pool_burned must be retire|rest, got {self.warm_pool_burned!r}")
+        for n in ("warm_pool_tabs", "warm_pool_max_uses", "warm_pool_max_blocks",
+                  "warm_pool_parallel"):
+            at_least(n, 1)
+        for n in ("warm_pool_interval_s", "warm_pool_refresh_h", "warm_pool_max_age_d"):
+            positive(n)
+        if self.warm_pool_mode.strip().lower() not in ("quick", "full"):
+            problems.append(f"warm_pool_mode must be quick|full, got {self.warm_pool_mode!r}")
+        if self.warm_pool_rescue.strip().lower() not in ("vendor", "any", "off"):
+            problems.append(f"warm_pool_rescue must be vendor|any|off, got {self.warm_pool_rescue!r}")
+        if self.forms_mode.strip().lower() not in ("fast", "human"):
+            problems.append(f"forms_mode must be fast|human, got {self.forms_mode!r}")
+        # Site login
+        for n in ("login_relogin_interval_s", "login_session_max_age_s"):
+            at_least(n, 0)
+        positive("login_timeout_s")
+        # Recorded flows
+        at_least("flows_pace", 0)
+        for n in ("flows_step_wait_ms", "flows_record_timeout_s"):
+            positive(n)
+        if self.deep_search_render.strip().lower() not in ("auto", "always", "never"):
+            problems.append(f"deep_search_render must be auto|always|never, got {self.deep_search_render!r}")
+        for n in ("deep_search_max_pages", "deep_search_max_rows", "deep_search_detail_concurrency"):
+            at_least(n, 1)
+        for n in ("deep_search_detail", "deep_search_page_delay_s", "deep_search_detail_delay_s"):
+            at_least(n, 0)
         if problems:
             raise ValueError("; ".join(problems))
         # The rate ceiling follows the floor rather than refusing: a control
@@ -193,6 +226,183 @@ class Settings(BaseSettings):
     # browser's cookie store is one per process (bug 136's rule), and an
     # operator-chosen routing table does not get to override tenant isolation.
     rendered_first_domains: list[str] = ["realtor.com"]
+
+    # ── Warm session pool (net/warmpool.py, net/warmer.py) ───────────────────
+    # A pool of independent browser identities: each is its own persistent
+    # Chromium profile that visited ordinary sites the way a person does, so
+    # it carries its own visitor ids, consent state and history. The one
+    # challenge browser above is a single identity; when a vendor (DataDome,
+    # PerimeterX, Akamai, Cloudflare) refuses it there was nothing else to
+    # present, and the fetch ended as Blocked. With the pool on, that fetch
+    # leases a warm session and runs the page once more on it.
+    # On by default with five sessions (ten warmed back to back from one
+    # address drew walls from the warm sites themselves; five do not): the servers (`searchio serve`, `searchio
+    # mcp`) warm them in the background at startup and keep the pool full. A
+    # one-shot command uses the sessions that exist and never starts a warm.
+    # Each session is a real browser profile on disk (about 80 MB) and a warm
+    # run is a minute of real traffic; 0 turns the pool off.
+    # Needs the patchright sidecar script; without it the pool reports
+    # unavailable and the ladder behaves exactly as before.
+    warm_pool_size: int = 5            # usable sessions to keep; 0 = pool off
+    warm_pool_max: int = 0             # growth ceiling under demand (0 = size)
+    # New sessions the maintainer warms side by side. Each is a Chromium
+    # with a few tabs loading real sites, so this is CPU and bandwidth.
+    warm_pool_parallel: int = 3
+    # The background maintainer: creates sessions up to the target, re-warms
+    # idle ones, retires old ones, reclaims leases a dead process left.
+    warm_pool_auto: bool = True
+    # Curriculum of a new session. quick: 6-8 common sites in a few tabs,
+    # about a minute. full: search, news, social, shops, revisits; ~10 min.
+    warm_pool_mode: str = "quick"
+    warm_pool_tabs: int = 4            # tabs open at once during a warm
+    warm_pool_sites: list[str] = []    # replace the built-in curriculum
+    # Sessions kept with their browser already running, so a lease costs no
+    # Chromium launch (about 250 MB each while idle).
+    warm_pool_hot: int = 1
+    warm_pool_keepalive_s: float = 120.0   # browser stays up this long after a lease
+    warm_pool_refresh_h: float = 48.0  # re-warm a session idle this long
+    warm_pool_max_age_d: float = 30.0  # retire a session this old
+    warm_pool_max_uses: int = 400
+    # Rest between two leases of one session (jittered up to 2x). Short on
+    # purpose: a person clicks through a site every few seconds, and the
+    # per-domain limiter already paces the host.
+    warm_pool_cooldown_s: float = 3.0
+    # A blocked fetch waits at most this long for a busy session to come
+    # back before it gives up (only when the pool holds sessions at all).
+    warm_pool_wait_s: float = 6.0
+    # A session a host refused is not offered to that host again for this
+    # long; other hosts still get it.
+    warm_pool_wall_ttl_s: float = 21600.0
+    # A burned session: refused warm_pool_max_blocks times in a row, or
+    # refused by a host that let another session through minutes later.
+    # retire: its browser stops, its profile is deleted and the maintainer
+    # warms a new session in its place at once. rest: it is quarantined for
+    # warm_pool_quarantine_s and re-warmed. A host that refuses every identity
+    # (three sessions, none through) judges the address, not the session:
+    # its walls never burn one, and reads of it stop spending sessions.
+    warm_pool_burned: str = "retire"
+    warm_pool_max_blocks: int = 2
+    warm_pool_quarantine_s: float = 21600.0
+    warm_pool_visible: bool = False    # on-screen windows instead of off-screen
+    # One egress per session: a new session takes the proxy that carries the
+    # fewest sessions. A clearance cookie is bound to the address that earned
+    # it, so a session with its own proxy keeps its cookies in its own
+    # browser. Entries are http://, https:// or socks5:// URLs; an entry that
+    # is not one is ignored and the pool status says so (it is not refused
+    # here: a validation error would print the whole list, passwords and
+    # all). A proxy whose launches or warms fail three times in a row gets no
+    # new session for six hours. The status shows each egress as a short
+    # label, never the URL.
+    warm_pool_proxies: list[str] = Field(default_factory=list, repr=False, exclude=True)
+    # Pace of background warms, counted per egress (per proxy when proxies are
+    # set, else for the machine's address) and kept in the pool's store. A
+    # warm is real traffic to common sites, and those sites count visitors
+    # per address. At most warm_pool_warms_per_hour and _per_day warms; the
+    # first warm_pool_warm_burst warms of an hour that make a new session run
+    # back to back (the first fill, a burned session's replacement); every
+    # other warm waits warm_pool_warm_gap_s after the one before. 0 turns a
+    # limit off. When warm_pool_wall_share of the sites in recent warms were
+    # walled the address is being refused: warms run one at a time with a
+    # gap 3x as long (12x and no refresh at 0.6). 0 = never slow down.
+    warm_pool_warms_per_hour: int = 8
+    warm_pool_warms_per_day: int = 24
+    warm_pool_warm_gap_s: float = 300.0
+    warm_pool_warm_burst: int = 6
+    warm_pool_wall_share: float = 0.34
+    warm_pool_dir: str = ""            # default <state_dir>/warm-pool
+    warm_pool_interval_s: float = 60.0     # maintainer tick
+    warm_pool_warm_budget_s: float = 0.0   # hard cap on one warm run (0 = none)
+    # Which blocks earn a warm-session pass. vendor: a named anti-bot vendor
+    # or a challenge page (the default challenge browser was judged, so a
+    # different identity can change the answer). any: every Blocked except a
+    # robots refusal. off: the pool is only used when asked for by name.
+    warm_pool_rescue: str = "vendor"
+    # After a warm session got a host through, the host opens on the pool
+    # for this long instead of paying the whole refused climb first.
+    warm_pool_first_ttl_s: float = 1800.0
+    # The learned list, kept on disk with the pool: every host that only a
+    # warm session got through. For warm_pool_need_ttl_d days after its last
+    # such read the host opens on the pool from the first request, and the
+    # maintainer has each session read the front page of the warm_pool_prime
+    # most used hosts ahead of need (one visit per pass; 0 = no visits).
+    # A refusal on such a visit keeps that session away from the host and
+    # costs nothing else. A host gets one visit per warm_pool_prime_gap_s,
+    # and none for six hours after it refused two in a row.
+    warm_pool_prime: int = 8
+    warm_pool_prime_gap_s: float = 300.0
+    warm_pool_need_ttl_d: float = 14.0
+
+    # ── Forms (forms.py) ─────────────────────────────────────────────────────
+    # Fill and submit web forms through the browser tier: one call lists a
+    # page's fields, one call fills them. The library and the CLI always
+    # work. The network surfaces (MCP tools, HTTP routes) expose them only
+    # when this is on: a hosted searchio that submits arbitrary forms from
+    # its address for any caller is an abuse path, so the operator opts in.
+    # The research workers never get them: a worker reads untrusted pages,
+    # and a page must not be able to talk it into submitting a form.
+    forms_enabled: bool = False
+    # Hosts form tools may open (a host or any subdomain of it). Empty = any.
+    forms_allow_domains: list[str] = []
+    # fast: one script sets every field (a 15-field form in under a second).
+    # human: real typing and mouse movement per field, for guarded sites.
+    forms_mode: str = "fast"
+
+    # ── Site login (login.py, net/credstore.py) ──────────────────────────────
+    # Scripted sign-in for the sites the user listed (`searchio login add`, or
+    # SEARCHIO_LOGIN_<SITE>_USER / _PASSWORD / _TOTP_SECRET), and a by-hand
+    # window for any site. No password is a setting: a validation error
+    # prints its input, so secrets stay out of this class.
+    # A read of a listed site that comes back logged out signs in again once
+    # and reads again. Off: only `searchio login run` signs in.
+    login_auto: bool = True
+    # At most one automatic sign-in per site in this many seconds.
+    login_relogin_interval_s: float = 900.0
+    # A saved session older than this is signed in again before a read
+    # (0 = no age limit: only a logged-out page triggers a sign-in).
+    login_session_max_age_s: float = 0.0
+    # Budget of one scripted sign-in, browser start included.
+    login_timeout_s: float = 180.0
+
+    # ── Recorded flows (recorder.py, flows.py) ───────────────────────────────
+    # A person does a flow once in a visible browser (`searchio record`);
+    # searchio replays it later with other values. The library and the CLI
+    # always work. The network surfaces (the MCP `flow` tool, the /flows
+    # routes) exist only when this is on, for the same reason as the form
+    # tools: a replay types into a site and submits its forms, and an agent
+    # that can patch a flow can point it at any page forms_allow_domains
+    # allows.
+    flows_enabled: bool = False
+    flows_dir: str = ""                    # default <state_dir>/flows
+    # How long a replay waits for a step's element or its expected outcome.
+    flows_step_wait_ms: int = 8000
+    # Think time between replayed steps: 1.0 is about what the person took
+    # (0.25-2.5 s a step, with jitter); 0 = no pause.
+    flows_pace: float = 1.0
+    # A recording nobody ends stops after this long.
+    flows_record_timeout_s: float = 1800.0
+
+    # ── Deep search (deepsearch.py, embedded.py) ─────────────────────────────
+    # One listing search read to the bottom: paged rows, the filters the
+    # site really applied, and the top rows' own pages opened and compared.
+    # A caller's arguments override the three limits, up to the hard
+    # ceilings in deepsearch.py (20 pages, 500 rows, 10 detail pages).
+    deep_search_max_pages: int = 3
+    deep_search_max_rows: int = 60
+    deep_search_detail: int = 3
+    # Pacing: seconds between result pages, between detail-page starts, and
+    # how many detail pages are open at once. The ladder's own per-host
+    # limits and robots policy apply on top.
+    deep_search_page_delay_s: float = 2.0
+    deep_search_detail_delay_s: float = 1.5
+    deep_search_detail_concurrency: int = 2
+    # Detail pages and the browser tier. auto: a page whose plain read shows
+    # no price or availability is read once more in the browser (a price
+    # panel built by script). always | never. Needs max_tier 2.
+    deep_search_render: str = "auto"
+    # A read of a result page whose records carry no numeric price (a
+    # display-price object, an id instead of a link) still gets its
+    # "Listings" rows, found by shape in the page's embedded data.
+    listing_embedded_rows: bool = True
 
     # ── Providers ────────────────────────────────────────────────────────────
     fanout: int = 4  # providers queried in parallel per search
@@ -621,6 +831,11 @@ class Settings(BaseSettings):
     #: bot wall the sidecar did not flag (a 200 "Access Denied"), not only
     #: when the sidecar reports a refusal.
     tier2_warmup_on_wall: bool = False  # b89 NEUTRAL (#176)
+    #: A real-browser reply that carries a refusing status (403) over a page
+    #: the browser reached after solving Cloudflare's challenge (it now holds
+    #: cf_clearance for the host) is the page: no origin visit, no second
+    #: navigation. Live on crunchbase.com: 48 s -> 14 s for the same page.
+    tier2_cleared_challenge: bool = True
     #: Visit the origin before the deep URL on every tier-2 browser pass.
     tier2_origin_first: bool = False
     tier2_origin_dwell_s: float = 1.5
@@ -629,9 +844,12 @@ class Settings(BaseSettings):
     search_wall_rescue: bool = True  # b92 WIN (#179)
     #: A host whose read got through only on the challenge browser's rescue
     #: opens its next reads there (for this long), skipping the tiers and the
-    #: engine pass that just failed; a failed opener unlearns it.
-    learn_rendered_first: bool = False  # b96 NEUTRAL (#183)
-    learn_rendered_first_ttl_s: float = 1800.0
+    #: engine pass that just failed; a failed opener unlearns it, and so does
+    #: a cheaper rung that reads the host again. Kept in the domain-profile
+    #: store, so the next process opens there too. When the TTL runs out one
+    #: read pays the engine pass again and re-learns or drops the memo.
+    learn_rendered_first: bool = True  # b96 NEUTRAL (#183) on the fixture; on 2026-12-04 (live: the refused engine pass rode every read of a walled host)
+    learn_rendered_first_ttl_s: float = 21600.0
     #: The navigation state a real-browser (patchright) tier-2 fetch waits
     #: for before reading: "" = the sidecar's default (load), or
     #: "domcontentloaded" / "commit" / "networkidle".

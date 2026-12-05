@@ -20,8 +20,18 @@ Tools exposed:
     search_items   Marketplace/product listings with prices.
     search_local   Facebook Marketplace classifieds near a city.
     read_url       Fetch one URL through the blocking-resistant ladder.
+    deep_search    Page a listing search, verify its filters, check top rows.
     research       Run the multi-step research swarm (needs an LLM key).
     stats          Ladder + provider health.
+    session_pool   Warm browser sessions: report, or warm more.
+    site_login     Sign in to a site the user listed (site name only), or its state.
+
+With ``SEARCHIO_FORMS_ENABLED=1`` (off by default; see :func:`_form_tools`)::
+
+    form_inspect   List a page's forms and fields in one call.
+    form_fill      Fill a form in one call; submit when asked.
+    form_fill_many Data entry: the same form once per record.
+    form_close     Close a form tab.
 
 Payment gate (x402): when ``SEARCHIO_MCP_PAYMENT`` is set, every billable tool
 checks a gate before it runs. A missing/insufficient payment yields an MCP
@@ -79,13 +89,21 @@ async def _warm_lifespan(_server):
     (``warmup_on_start``): the first tool call then skips the cold-start
     imports, robots round trips and TLS handshakes."""
     task = None
-    if get_settings().warmup_on_start:
+    s = get_settings()
+    if s.warmup_on_start:
         task = asyncio.ensure_future((await _engine()).warmup())
+    # The warm session pool's maintainer runs for the server's lifetime,
+    # whether or not the ladder warm-up is on. Only when the pool is on:
+    # building the engine here would undo its lazy start for everyone else.
+    pool = None
+    if s.warm_pool_size > 0:
+        pool = asyncio.ensure_future((await _engine()).start_pool())
     try:
         yield {}
     finally:
-        if task is not None and not task.done():
-            task.cancel()
+        for t in (task, pool):
+            if t is not None and not t.done():
+                t.cancel()
 
 
 async def shutdown() -> None:
@@ -177,6 +195,188 @@ async def _guarded(tool: str, coro):
         raise
     except SearchioError as exc:
         raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+
+
+# ── form tools ───────────────────────────────────────────────────────────────
+
+def _form_tools(mcp: "FastMCP") -> None:
+    """Register the form tools (``forms_enabled``).
+
+    Two calls do a whole form: ``form_inspect`` lists the fields, ``form_fill``
+    sets them all and (when asked) submits. A model never clicks through a
+    page field by field, which is where browser automation spends its time
+    and its tokens.
+    """
+
+    @mcp.tool()
+    async def form_inspect(url: str = "", tab: str = "", warm: bool = False) -> dict:
+        """List the forms on a page and every field in them, in one call.
+
+        Opens the URL in a browser tab that stays open; the reply names it
+        as ``tab``. Each field has a ``ref`` (like "f3"), a label, a type,
+        its current value, its options (select/radio) and ``required``;
+        each submit button has a ref too ("s1"). Password values are never
+        returned. Call form_fill next, with the same ``tab``.
+
+        Args:
+            url: Page to open. Leave empty to re-read an open ``tab``.
+            tab: A tab id an earlier form call returned.
+            warm: Use a pre-warmed browser session (for sites that block
+                automation). Needs the warm session pool.
+        """
+        eng = await _engine()
+        return _to_jsonable(await _guarded(
+            "form_inspect", eng.form_inspect(url.strip(), tab=tab.strip(), warm=warm)))
+
+    @mcp.tool()
+    async def form_fill(
+        fields: dict,
+        url: str = "",
+        tab: str = "",
+        submit: bool = False,
+        expect: dict | None = None,
+        mode: str = "",
+        warm: bool = False,
+        wait_ms: int = 5000,
+        form: str = "",
+    ) -> dict:
+        """Fill a web form in one call, and optionally submit it.
+
+        Name each field by its ``ref`` from form_inspect, or by its label,
+        name, id or placeholder: {"Email": "a@b.co", "f4": "Texas",
+        "Subscribe": true}. Checkboxes take true/false, selects take the
+        option text or value, multi-selects take a list. Nothing is sent to
+        the site unless ``submit`` is true.
+
+        The reply lists what was filled, what was skipped and why, required
+        fields still empty, and after a submit: the new URL, title, any
+        validation errors the page shows, and a text excerpt.
+
+        Args:
+            fields: Field -> value.
+            url: Page to open first. Leave empty to fill an open ``tab``.
+            tab: A tab id from form_inspect (keeps the page state).
+            submit: Submit the form after filling.
+            expect: QA checks on the page after the submit, any of
+                {"url_contains": "...", "text_contains": ["..."],
+                "text_absent": ["..."], "no_errors": true}.
+            mode: fast (default: one script sets every field) or human
+                (real typing and mouse movement, for guarded sites).
+            warm: Use a pre-warmed browser session.
+            wait_ms: How long to wait for the page to settle after a submit.
+            form: Which form, when the page has several: its index from
+                form_inspect ("0", "1"), its id or its name. Default: the
+                form the named fields are in.
+        """
+        eng = await _engine()
+        return _to_jsonable(await _guarded("form_fill", eng.form_fill(
+            fields, url=url.strip(), tab=tab.strip(), form=form.strip() or None,
+            submit=submit, mode=mode.strip().lower(), warm=warm,
+            wait_ms=wait_ms, expect=expect)))
+
+    @mcp.tool()
+    async def form_fill_many(
+        url: str,
+        records: list[dict],
+        submit: bool = True,
+        expect: dict | None = None,
+        mode: str = "",
+        warm: bool = False,
+        stop_on_error: bool = True,
+        form: str = "",
+    ) -> dict:
+        """Data entry: submit the same form once per record.
+
+        Opens ``url`` fresh for each record, fills it, submits it, and
+        reports each row's outcome. At most 50 records per call.
+
+        Args:
+            url: The page that holds the form.
+            records: One field -> value mapping per submission.
+            submit: Submit each record (default true). False fills only,
+                as a dry run of the field matching.
+            expect: The same QA checks as form_fill, applied to every row.
+            mode: fast | human.
+            warm: Use a pre-warmed browser session.
+            stop_on_error: Stop at the first row that fails (default true).
+            form: Which form, when the page has several.
+        """
+        eng = await _engine()
+        return _to_jsonable(await _guarded("form_fill_many", eng.form_fill_many(
+            url.strip(), records, form=form.strip() or None, submit=submit,
+            mode=mode.strip().lower(), warm=warm, expect=expect,
+            stop_on_error=stop_on_error)))
+
+    @mcp.tool()
+    async def form_close(tab: str) -> dict:
+        """Close a form tab when the work on that page is done.
+
+        Args:
+            tab: The tab id form_inspect or form_fill returned.
+        """
+        eng = await _engine()
+        return _to_jsonable(await _guarded("form_close", eng.form_close(tab.strip())))
+
+
+# ── Recorded flows ───────────────────────────────────────────────────────────
+
+def _flow_tools(mcp: "FastMCP") -> None:
+    """Register the ``flow`` tool (``flows_enabled``). One tool, four actions:
+    a person records a flow at the command line; a model lists, replays and
+    repairs it here."""
+
+    @mcp.tool()
+    async def flow(action: str, name: str = "", values: dict[str, Any] | None = None,
+                   step: int = 0, patch: dict[str, Any] | None = None, warm: bool = False,
+                   keep_tab: bool = False) -> dict:
+        """Replay a flow that a person recorded once in a browser (a site search,
+        a multi-page form, a sign-in), with other values.
+
+        Actions:
+          list  - the recorded flows and their parameters.
+          show  - one flow: parameters and numbered steps with their locators.
+          run   - replay ``name`` with ``values``. Returns ``{ok, steps_run,
+                  steps_total, url, title, text or rows, matched}``. A run that
+                  stops has ``ok`` false, ``failed_step``, ``reason``,
+                  ``expected`` and ``page`` (text, fields, buttons): use them
+                  to repair the step with ``patch``, then run again.
+          patch - repair step number ``step`` of ``name``.
+
+        Do not put a password or a one-time code in ``values``: leave it out.
+        The server reads a secret parameter from its own environment, and the
+        result never holds it.
+
+        Args:
+            action: list | show | run | patch.
+            name: The flow's name (show, run, patch).
+            values: run: parameter name -> value, e.g. {"query": "steel bolt"}.
+                A parameter with a default may be left out.
+            step: patch: the step's number, as ``show`` gives it.
+            patch: patch: any of {"locators": ["role=button[Search]", "name=q",
+                "text=Next", "css=form button"], "value": "{{query}}",
+                "expect": {"url": "https://site/results*"},
+                "insert": {a whole step, placed before ``step``},
+                "delete": true}.
+            warm: run: use a pre-warmed browser session (for sites that block
+                automation).
+            keep_tab: run: leave the last page open as a form tab; the result
+                names it as ``tab``.
+        """
+        eng = await _engine()
+        act = action.strip().lower()
+        if act == "list":
+            return _to_jsonable(eng.flow_list())
+        if act == "show":
+            return _to_jsonable(eng.flow_show(name.strip()))
+        if act == "run":
+            return _to_jsonable(await _guarded("flow", eng.flow_run(
+                name.strip(), values or {}, warm=warm, keep_tab=keep_tab)))
+        if act == "patch":
+            p = patch or {}
+            return _to_jsonable(eng.flow_patch(
+                name.strip(), int(step), locators=p.get("locators"), value=p.get("value"),
+                expect=p.get("expect"), insert=p.get("insert"), delete=bool(p.get("delete"))))
+        return {"ok": False, "error": f"unknown action {action!r}: use list, show, run or patch"}
 
 
 # ── server construction ──────────────────────────────────────────────────────
@@ -332,6 +532,61 @@ def build_server() -> "FastMCP":
         return _to_jsonable(t)
 
     @mcp.tool()
+    async def deep_search(
+        url: str = "",
+        site: str = "",
+        query: dict | None = None,
+        max_pages: int = 3,
+        max_rows: int = 60,
+        detail: int = 3,
+        sort: str = "price",
+        full: bool = False,
+    ) -> dict:
+        """Read one listing search to the bottom: all pages, verified filters,
+        and the top rows checked on their own pages.
+
+        Use it for "find me a stay / home / item under X" on a listing site,
+        instead of one read_url of the first page. It reads the result list
+        page by page (rows de-duplicated), checks against the page's own
+        state which filters the site really applied (a URL filter the site
+        ignored is reported under ``filters.not_applied``), opens the top
+        rows' own pages to confirm price, availability, capacity and rating,
+        and returns the rows ranked, one line each: ``rank. title | price |
+        rating | facts | url``. An opened row has a line saying what its
+        page confirmed, what differed and what it did not show.
+
+        Give ``url`` (a search URL you already have), or ``site`` + ``query``
+        for a site with a query builder: airbnb (stays), zillow (homes for
+        sale). For any other site without a URL the answer is
+        ``error: no_builder`` with what to do next (the form tools); a URL
+        is never guessed.
+
+        Args:
+            url: A listing search URL. Its query parameters are the filters
+                that get verified.
+            site: airbnb | zillow, with ``query``, in place of ``url``.
+            query: {"place": "Chattanooga, TN", "checkin": "2026-12-12",
+                "checkout": "2026-12-19", "guests": 4, "max_price": 2000,
+                "min_price": 0, "bedrooms": 2, "beds": 2, "baths": 1}. Any
+                subset. With dates, max_price is the stay's total. Other
+                keys go to the site as raw filters and are verified too.
+            max_pages: Result pages to read (1-20).
+            max_rows: Stop after this many rows (1-500).
+            detail: How many top rows have their own page opened (0-10).
+            sort: price | rating | relevance (the site's order).
+            full: Return every row as an object with all fields instead of
+                one line per row.
+        """
+        from .deepsearch import compact
+
+        eng = await _engine()
+        res = await _guarded("deep_search", eng.deep_search(
+            url.strip(), site=site.strip(), query=query or None,
+            max_pages=max_pages, max_rows=max_rows, detail=detail,
+            sort=sort.strip().lower() or "price"))
+        return _to_jsonable(res if full else compact(res))
+
+    @mcp.tool()
     async def read_url(url: str, offset: int = 0, max_chars: int = 0,
                        focus: str = "") -> dict:
         """Fetch one URL through the blocking-resistant acquisition ladder.
@@ -392,6 +647,63 @@ def build_server() -> "FastMCP":
         """Ladder and provider health (per-domain learned tiers, block rates)."""
         eng = await _engine()
         return _to_jsonable(eng.stats())
+
+    @mcp.tool()
+    async def session_pool(warm: int = 0, mode: str = "") -> dict:
+        """The warm session pool: pre-warmed browser identities for walled sites.
+
+        Each session is a separate browser profile that visited ordinary
+        sites, so it has its own visitor ids and history. A read that a
+        vendor refuses (DataDome, PerimeterX, Akamai, Cloudflare) is retried
+        on one automatically; this tool only reports and tops up the pool.
+
+        Args:
+            warm: Create and warm this many new sessions now (0 = report only).
+                A quick warm takes about a minute per session.
+            mode: quick | full (default: the configured mode).
+        """
+        eng = await _engine()
+        out: dict = {}
+        if warm > 0:
+            out["warmed"] = await _guarded(
+                "session_pool", eng.pool_warm(min(int(warm), 8), mode=mode.strip().lower()))
+        out.update(eng.pool_status())
+        return _to_jsonable(out)
+
+    if get_settings().forms_enabled:
+        _form_tools(mcp)
+
+    # ── Site login ───────────────────────────────────────────────────────────
+    @mcp.tool()
+    async def site_login(site: str, by_hand: bool = False, force: bool = False,
+                         status_only: bool = False) -> dict:
+        """Sign in to a site so later reads of it are logged in, or report the state.
+
+        Use when a read of a site came back as its login page. The sign-in
+        details are the user's and stay on the server: this tool takes a site
+        name only, never a password or a code. A scripted sign-in works only
+        for a site the user listed; for any other site the result says so and
+        points at the window. Returns ``{ok, site, method, logged_in,
+        session_saved, age, reason, next}``; ``next`` says what to do when
+        ``ok`` is false (a CAPTCHA, a second factor and a "confirm it is you"
+        page all need a person).
+
+        Args:
+            site: The site's host name, such as "example.com".
+            by_hand: Open a visible browser window on the server's screen and
+                wait for a person to sign in there. Works for any site.
+            force: Sign in again even when a session is already saved.
+            status_only: Sign in to nothing; return the saved-session state.
+        """
+        eng = await _engine()
+        if status_only:
+            return _to_jsonable(eng.login_status(site.strip()))
+        return _to_jsonable(await _guarded(
+            "site_login", eng.login(site.strip(), by_hand=by_hand, force=force)))
+
+    # ── Recorded flows ───────────────────────────────────────────────────────
+    if getattr(get_settings(), "flows_enabled", False):
+        _flow_tools(mcp)
 
     @mcp.resource("searchio://health")
     async def health() -> str:

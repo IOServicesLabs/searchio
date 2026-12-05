@@ -12,30 +12,80 @@
 #       docker run -p 8080:8080 ghcr.io/ioserviceslabs/searchio-mcp \
 #         searchio-mcp --transport sse --host 0.0.0.0 --port 8080
 #
-#   Keep clearance/cookies across restarts:
+#   Keep clearance, cookies and the warm session pool across restarts:
 #       docker run -i --rm -v searchio-state:/root/.searchio ...
+#   One container per state volume: the pool tracks its browsers by process id.
+#
+#   The warm session pool (five browser profiles, see README section 10) runs
+#   in this image as it does on a desktop: the servers fill it in the
+#   background. Give the container 4 GB of memory and --shm-size=1g.
 #
 # The engine is built from the searchio-engine repo. The repo is private for
 # now: mount a read token as the BuildKit secret `engine_token` and the clone
-# authenticates via an http extraHeader (never a URL, never an image layer).
+# authenticates via an http extraHeader (never a URL, never an image layer;
+# basic x-access-token, which every GitHub token kind accepts).
 #   GitHub Actions: image.yml passes the ENGINE_CLONE_TOKEN repo secret.
 #   Local: docker build --secret id=engine_token,env=ENGINE_CLONE_TOKEN ...
 # Once the repo is public, drop the secret and the anonymous clone just works.
 # ARG ENGINE_REF pins an engine tag/branch (a release tag once they exist).
 #
+# The browser sidecar (the script that drives Chromium for the challenge tier,
+# the warm session pool and the form tools) comes from the SwarmIO repo, also
+# private for now: the secret `swarm_token` (or `engine_token` when one token
+# reads both repos) authenticates that clone the same way. Without access the
+# build still succeeds and the image has no browser tier: `searchio doctor`
+# says so.
+#   Local: docker build --secret id=engine_token,env=GH_TOKEN \
+#                       --secret id=swarm_token,env=GH_TOKEN -t searchio .
+#
 ARG PYTHON_VERSION=3.12
 ARG ENGINE_REF=main
+ARG SWARM_REF=main
+
+# ── Stage 0: browser sidecar script ──────────────────────────────────────────
+FROM debian:bookworm-slim AS swarm
+ARG SWARM_REF
+RUN --mount=type=secret,id=swarm_token,required=false \
+    --mount=type=secret,id=engine_token,required=false \
+    set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends git ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /opt/swarm-sidecar; \
+    tok=""; \
+    for f in /run/secrets/swarm_token /run/secrets/engine_token; do \
+      if [ -z "$tok" ] && [ -s "$f" ]; then tok="$(cat "$f")"; fi; \
+    done; \
+    set -- clone --depth 1 --branch "${SWARM_REF}" --filter=blob:none --sparse \
+      https://github.com/IOServicesLabs/SwarmIO /swarm; \
+    if [ -n "$tok" ]; then \
+      auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tok" | base64 -w0)"; \
+      git -c "http.extraHeader=$auth" "$@" \
+        && git -C /swarm -c "http.extraHeader=$auth" \
+        sparse-checkout set crates/swarm-tools/python || true; \
+    else \
+      GIT_TERMINAL_PROMPT=0 git "$@" \
+        && git -C /swarm sparse-checkout set crates/swarm-tools/python || true; \
+    fi; \
+    src=/swarm/crates/swarm-tools/python; \
+    if [ -f "$src/browser_sidecar.py" ] && [ -f "$src/_sidecar_kernel.py" ]; then \
+      cp "$src/browser_sidecar.py" "$src/_sidecar_kernel.py" /opt/swarm-sidecar/; \
+      echo "browser sidecar: included"; \
+    else \
+      echo "WARNING: SwarmIO not readable: this image has NO browser tier, warm pool or form tools"; \
+    fi
 
 # ── Stage 1: Rust engine sidecar ─────────────────────────────────────────────
 FROM rust:1-bookworm AS engine
 ARG ENGINE_REF
 RUN --mount=type=secret,id=engine_token,required=false \
-    set -eux; \
+    set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends git ca-certificates; \
     rm -rf /var/lib/apt/lists/*; \
     if [ -s /run/secrets/engine_token ]; then \
-      git -c "http.extraHeader=AUTHORIZATION: bearer $(cat /run/secrets/engine_token)" \
+      auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(cat /run/secrets/engine_token)" | base64 -w0)"; \
+      git -c "http.extraHeader=$auth" \
         clone --depth 1 --branch "${ENGINE_REF}" \
         https://github.com/IOServicesLabs/searchio-engine /engine; \
     else \
@@ -56,6 +106,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SEARCHIO_SIDECAR_ENGINE=1 \
     SEARCHIO_SIDECAR_AUTOSTART=1 \
     SEARCHIO_ENGINE_BIN=/usr/local/bin/se-serve \
+    # The browser sidecar script (challenge tier, warm pool, forms). When the
+    # build could not read SwarmIO the file is absent and those stay off.
+    SEARCHIO_SIDECAR_SCRIPT=/opt/swarm-sidecar/browser_sidecar.py \
+    # Warm two sessions at a time here, not three: a Chromium in a container
+    # renders in software, and three warms at once filled a 4 GB container.
+    SEARCHIO_WARM_POOL_PARALLEL=2 \
     # The challenge sidecar's browser: headed (on Xvfb, see CMD), no
     # user-namespace sandbox in a container.
     SWARM_BROWSER_HEADLESS=0 \
@@ -76,6 +132,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=engine /engine/target/release/se-serve /usr/local/bin/se-serve
+COPY --from=swarm /opt/swarm-sidecar /opt/swarm-sidecar
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
@@ -87,9 +144,14 @@ RUN pip install --no-cache-dir '.[mcp]' patchright \
 # keep them across container restarts.
 VOLUME /root/.searchio
 
-# stdio MCP by default (pair with `docker run -i`), on a virtual display so
-# the challenge tier's Chromium can run headed. xvfb-run as PID 1 never sees
-# Xvfb's ready signal and hangs (3/3 runs; 3/3 fine under an init), so tini
-# is PID 1.
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", "searchio-mcp"]
+# stdio MCP by default (pair with `docker run -i`). Every command runs on a
+# virtual display -- the default one, `searchio serve`, `searchio warm`, an
+# SSE server -- so the challenge tier and the warm pool can run Chromium
+# headed whichever one the operator starts. The entry script starts Xvfb and
+# then exec()s the command, so under tini the server itself receives a
+# `docker stop` and closes its browsers and their profiles cleanly (give it
+# time: `docker stop -t 60`).
+COPY docker/searchio-entry.sh /usr/local/bin/searchio-entry
+RUN sed -i 's/\r$//' /usr/local/bin/searchio-entry && chmod +x /usr/local/bin/searchio-entry
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/searchio-entry"]
+CMD ["searchio-mcp"]

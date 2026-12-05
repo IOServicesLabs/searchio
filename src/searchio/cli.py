@@ -382,6 +382,79 @@ def transcript(
 
 
 @app.command()
+def deep(
+    target: str = typer.Argument(..., help="A search URL, or a site that has a query builder: airbnb | zillow."),
+    place: str = typer.Option("", "--place", help='Where, like "Chattanooga, TN".'),
+    checkin: str = typer.Option("", "--checkin", help="Arrival date, 2026-12-12."),
+    checkout: str = typer.Option("", "--checkout", help="Departure date."),
+    guests: int = typer.Option(None, "--guests", min=1),
+    min_price: float = typer.Option(None, "--min-price", min=0),
+    max_price: float = typer.Option(None, "--max-price", min=0,
+                                    help="Highest price (the stay's total when dates are given)."),
+    bedrooms: int = typer.Option(None, "--bedrooms", min=0, help="At least this many bedrooms."),
+    beds: int = typer.Option(None, "--beds", min=0),
+    baths: float = typer.Option(None, "--baths", min=0),
+    param: list[str] = typer.Option([], "--param", help='A raw site filter: "superhost=true". Repeat.'),
+    pages: int = typer.Option(None, "--pages", min=1, max=20, help="Result pages to read (default 3)."),
+    rows: int = typer.Option(None, "--rows", min=1, max=500, help="Stop after this many rows (default 60)."),
+    detail: int = typer.Option(None, "--detail", min=0, max=10,
+                               help="Top rows whose own page is opened and compared (default 3; 0: none)."),
+    sort: str = typer.Option("price", "--sort", help="price | rating | relevance"),
+    render: str = typer.Option("", "--render", help="Detail pages in the browser: auto | always | never."),
+    url_only: bool = typer.Option(False, "--url-only", help="Print the search URL the builder makes; fetch nothing."),
+    max_tier: int = typer.Option(None, "--max-tier"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Deep search: page a listing search, verify its filters, check the top rows.
+
+    Reads the result list page by page, checks against the page's own
+    state which filters the site applied, opens the top rows' own pages,
+    and prints the rows ranked with a confidence note. Exit code 1 when no
+    rows were found or the site has no builder.
+    """
+    from .deepsearch import render_text
+
+    s = _settings(max_tier, False)
+    mode = render.strip().lower()
+    if mode not in ("", "auto", "always", "never"):
+        err_console.print(f"[bold red]invalid:[/] --render must be auto|always|never, got {render!r}")
+        raise typer.Exit(2)
+    query: dict = {k: v for k, v in (
+        ("place", place.strip()), ("checkin", checkin.strip()), ("checkout", checkout.strip()),
+        ("guests", guests), ("min_price", min_price), ("max_price", max_price),
+        ("bedrooms", bedrooms), ("beds", beds), ("baths", baths)) if v not in (None, "")}
+    for pair in param:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            err_console.print(f"[bold red]invalid:[/] --param wants key=value, got {pair!r}")
+            raise typer.Exit(2)
+        query[key.strip()] = value.strip()
+    is_url = target.strip().lower().startswith(("http://", "https://"))
+
+    async def go():
+        async with Engine(s) as eng:
+            if url_only:
+                res = eng.search_url(target, query)
+            else:
+                res = await eng.deep_search(
+                    target.strip() if is_url else "", site="" if is_url else target.strip(),
+                    query=query, max_pages=pages, max_rows=rows, detail=detail,
+                    sort=sort.strip().lower(), render={"always": True, "never": False}.get(mode))
+            if json_out:
+                _emit_json(jsonlib.dumps(res, default=str))
+            elif url_only and res.get("ok"):
+                console.print(res["url"], markup=False, highlight=False, soft_wrap=True)
+                for note in res.get("notes", []) + [f"not a filter on this site: {u}" for u in res["unsupported"]]:
+                    err_console.print(f"[dim]{_esc(note)}[/]")
+            else:
+                console.print(render_text(res), markup=False, highlight=False, soft_wrap=True)
+            if not res.get("ok"):
+                raise typer.Exit(1)
+
+    _run(go())
+
+
+@app.command()
 def research(
     question: str = typer.Argument(..., help="The research question."),
     json_out: bool = typer.Option(False, "--json"),
@@ -497,6 +570,24 @@ def doctor() -> None:
             except Exception as exc:
                 console.print(f"[bold]tier 2[/]         [yellow]unavailable: {exc}[/]")
 
+            st = eng.pool_status()
+            if not st.get("enabled"):
+                console.print("[bold]warm pool[/]      [dim]off (SEARCHIO_WARM_POOL_SIZE=0)[/]")
+            elif not st.get("available", True):
+                console.print(f"[bold]warm pool[/]      [yellow]unavailable: "
+                              f"{_esc(str(st.get('reason') or ''))}[/]")
+            else:
+                counts = st.get("counts") or {}
+                ready = int(counts.get("ready", 0) or 0)
+                colour = "green" if ready else "yellow"
+                console.print(
+                    f"[bold]warm pool[/]      [{colour}]{ready} ready[/] of target "
+                    f"{st.get('target', 0)}"
+                    + ("" if ready else " [dim](run: searchio warm)[/]"))
+            console.print("[bold]form tools[/]     "
+                          + ("[green]on[/] (MCP + HTTP)" if s.forms_enabled
+                             else "[dim]CLI only (SEARCHIO_FORMS_ENABLED=0)[/]"))
+
             console.print("\n[bold]probing tiers[/]")
             for url in ("https://example.com", "https://www.indeed.com/"):
                 try:
@@ -515,6 +606,470 @@ def doctor() -> None:
                         + (f" · {p.last_block_vendor}" if p.last_block_vendor else "") + "[/]")
 
     _run(go())
+
+
+def _pool_table(st: dict) -> None:
+    """Print the warm pool: one summary line, one row per session."""
+    counts = st.get("counts") or {}
+    summary = ", ".join(f"{n} {k}" for k, n in counts.items() if n) or "no sessions"
+    state = "[green]on[/]" if st.get("available") else (
+        f"[yellow]unavailable: {_esc(str(st.get('reason') or ''))}[/]" if st.get("enabled")
+        else "[dim]off[/]")
+    console.print(f"[bold]warm pool[/]  {state} · target {st.get('target', 0)}"
+                  f" (max {st.get('max', st.get('target', 0))}) · {summary}")
+    if st.get("leases") or st.get("misses"):
+        console.print(f"[dim]{st.get('leases', 0)} leases · {st.get('passes', 0)} passed · "
+                      f"{st.get('blocks', 0)} blocked · {st.get('misses', 0)} misses[/]")
+    if st.get("dir"):
+        console.print(f"[dim]{_esc(str(st['dir']))}[/]")
+    rows = st.get("sessions") or []
+    if not rows:
+        return
+    table = Table(show_header=True, header_style="bold", box=None)
+    table.add_column("Session", no_wrap=True)
+    for col in ("State", "Age", "Warmed", "Uses", "Pass", "Walled", "Cookies", "Sites"):
+        table.add_column(col, no_wrap=True)
+
+    now = time.time()
+
+    def since(stamp, hours) -> str:
+        """How long ago, as a person reads it. ``stamp`` (epoch seconds) is
+        exact; ``hours`` is the rounded figure a status without it carries."""
+        try:
+            secs = now - float(stamp) if stamp else float(hours) * 3600.0
+        except (TypeError, ValueError):
+            return "-"
+        secs = max(0.0, secs)
+        if secs < 3600:
+            return f"{int(secs // 60)}m"
+        h = secs / 3600.0
+        return f"{h:.1f}h" if h < 48 else f"{h / 24:.1f}d"
+
+    for r in rows:
+        state = str(r.get("state", "")) + (" *" if r.get("hot") else "")
+        table.add_row(
+            str(r.get("id", "")), state, since(r.get("created"), r.get("age_h")),
+            since(r.get("warmed_at"), r.get("warmed_h")),
+            str(r.get("uses", 0)), str(r.get("passes", 0)), str(r.get("walled_hosts", 0)),
+            str(r.get("cookies", 0)), str(r.get("sites_ok", 0)))
+    console.print(table)
+    if any(r.get("hot") for r in rows):
+        console.print("[dim]* browser running[/]")
+    needs = st.get("needs") or []
+    if needs:
+        console.print("[bold]learned hosts[/] [dim](read on a warm session; sessions visit them ahead of need)[/]")
+        for n in needs[:12]:
+            where = "opens on the pool" if n.get("opens_on_pool") else "cheap tiers replay the clearance"
+            console.print(f"  {_esc(str(n.get('host', '')))}  [dim]{n.get('hits', 0)} reads · "
+                          f"{n.get('sessions_through', 0)} sessions through · {where}[/]")
+    pace = st.get("pace") or {}
+    if pace.get("note"):
+        console.print(f"[yellow]pace:[/] {_esc(str(pace['note']))}")
+
+    def pct(v) -> str:
+        return "-" if v is None else f"{float(v) * 100:.0f}%"
+
+    egress = st.get("egress") or []
+    if len(egress) > 1 or any(e.get("level") not in (None, "", "ok") or e.get("disabled") for e in egress):
+        console.print("[bold]egress[/] [dim](the address a session leaves from)[/]")
+        for e in egress:
+            extra = " · resting" if e.get("disabled") else ""
+            console.print(
+                f"  {_esc(str(e.get('egress', '')))}  [dim]{e.get('sessions', 0)} sessions · "
+                f"{e.get('warms_hour', 0)}/h {e.get('warms_day', 0)}/d warms · "
+                f"walled {pct(e.get('wall_share'))} · {e.get('level', 'ok')}{extra}[/]")
+    hist = st.get("history") or {}
+    for label, key in (("today", "today"), ("7 days", "last_7d")):
+        h = hist.get(key) or {}
+        if not (h.get("leases") or h.get("burns") or h.get("warm_ok") or h.get("warm_failed")):
+            continue
+        console.print(
+            f"[bold]{label}[/]  [dim]{h.get('leases', 0)} leases · {h.get('burns', 0)} burned "
+            f"({pct(h.get('burn_per_lease'))} of leases) · rescue pass {pct(h.get('rescue_pass_rate'))} · "
+            f"warms ok {pct(h.get('warm_success_rate'))} · warm sites walled {pct(h.get('warm_wall_share'))}[/]")
+    for r in rows:
+        # A session that is not simply ready says why on its own line.
+        if r.get("state") != "ready" and r.get("note"):
+            console.print(f"[dim]{r.get('id', '')}: {_esc(str(r['note'])[:120])}[/]")
+    if st.get("last_error"):
+        console.print(f"[dim]last error: {_esc(str(st['last_error'])[:200])}[/]")
+
+
+@app.command()
+def warm(
+    count: int = typer.Option(0, "--count", "-n", min=0, max=32,
+                              help="New sessions to create and warm (default: fill the pool)."),
+    mode: str = typer.Option("", "--mode", help="quick | full (default: the configured mode)."),
+    status: bool = typer.Option(False, "--status", help="Show the pool and exit."),
+    session: str = typer.Option("", "--session", help="Warm this existing session again."),
+    retire: str = typer.Option("", "--retire", help="Retire this session and delete its profile."),
+    visible: bool = typer.Option(False, "--visible", help="Show the browser windows on screen."),
+    watch: bool = typer.Option(False, "--watch",
+                               help="Keep the pool full in the foreground until Ctrl-C."),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Build warm browser sessions: profiles with their own ids and history.
+
+    Each session is a separate browser profile that visits ordinary sites
+    (news, search, video, shopping) the way a person does. A read that an
+    anti-bot vendor refuses is then retried on one of them. The servers keep
+    five (SEARCHIO_WARM_POOL_SIZE) and replace a burned one on their own.
+    """
+    s = _settings(None, False)
+    m = mode.strip().lower()
+    if m not in ("", "quick", "full"):
+        err_console.print("[bold red]invalid:[/] --mode must be quick or full")
+        raise typer.Exit(2)
+    acting = not status and not retire
+    if acting and s.warm_pool_size <= 0:
+        # An explicit `searchio warm` is the opt-in for this run; the pool
+        # stays off for every other command until the setting says otherwise.
+        s.warm_pool_size = max(count, 1)
+    if visible:
+        s.warm_pool_visible = True
+    set_settings(s)
+
+    async def go():
+        async with Engine(s) as eng:
+            if retire:
+                ok = await eng.pool_retire(retire.strip())
+                if not ok:
+                    err_console.print(f"[bold red]error:[/] no session {_esc(retire)}")
+                    raise typer.Exit(1)
+                console.print(f"retired {_esc(retire)}")
+                return
+            st = eng.pool_status()
+            if status:
+                if json_out:
+                    _emit_json(jsonlib.dumps(st, default=str))
+                else:
+                    _pool_table(st)
+                return
+            if st.get("enabled") and not st.get("available", True):
+                err_console.print(f"[bold red]error:[/] warm pool unavailable: {st.get('reason')}")
+                raise typer.Exit(1)
+            if session:
+                n, kw = 1, {"session_id": session.strip()}
+            else:
+                counts = st.get("counts") or {}
+                have = sum(int(counts.get(k, 0) or 0) for k in ("ready", "leased", "warming"))
+                # A session made but never warmed (an earlier warm failed) is
+                # picked up before a new one is created.
+                waiting = int(counts.get("new", 0) or 0)
+                n = count or max(int(st.get("target", 0) or 0) - have, waiting, 0)
+                kw = {}
+            reports: list[dict] = []
+            if n or session:
+                out = err_console if json_out else console
+                out.print(f"[dim]warming {n} session{'s' if n != 1 else ''} "
+                          f"({m or s.warm_pool_mode})…[/]")
+                # An explicit --count is the operator's own ask: it may lift
+                # the pool's ceiling. A fill-to-target run stays inside it.
+                reports = await eng.pool_warm(n, mode=m, grow=bool(count), **kw)
+            if watch:
+                await eng.start_pool()
+                (err_console if json_out else console).print(
+                    "[dim]keeping the pool full; Ctrl-C to stop[/]")
+                try:
+                    while True:
+                        await asyncio.sleep(3600)
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    pass
+            st = eng.pool_status()
+            if json_out:
+                _emit_json(jsonlib.dumps({"warmed": reports, **st}, default=str))
+                return
+            for r in reports:
+                mark = "[green]ok[/]" if r.get("ok") else "[red]failed[/]"
+                console.print(
+                    f"  {mark} {r.get('session_id', '')} "
+                    + ("skipped" if r.get("skipped") else
+                       f"{len(r.get('visited') or [])} sites, {len(r.get('walled') or [])} walled, "
+                       f"{r.get('cookies', 0)} cookies on {r.get('cookie_domains', 0)} domains, "
+                       f"{float(r.get('elapsed_s', 0) or 0):.0f}s")
+                    + (f" [red]{_esc(str(r.get('error'))[:120])}[/]" if r.get("error") else ""))
+            _pool_table(st)
+            if reports and not any(r.get("ok") for r in reports):
+                raise typer.Exit(1)
+
+    _run(go())
+
+
+form_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="Fill and submit web forms through the browser tier (QA, data entry).",
+)
+app.add_typer(form_app, name="form")
+
+
+def _field_pairs(sets: list[str], data: str) -> dict:
+    """--set "Label=value" pairs over an optional JSON object file."""
+    fields: dict = {}
+    if data:
+        try:
+            with open(data, encoding="utf-8-sig") as fh:
+                loaded = jsonlib.load(fh)
+        except (OSError, ValueError) as exc:
+            err_console.print(f"[bold red]invalid:[/] --data {data}: {exc}")
+            raise typer.Exit(2)
+        if not isinstance(loaded, dict):
+            err_console.print("[bold red]invalid:[/] --data must hold one JSON object")
+            raise typer.Exit(2)
+        fields.update(loaded)
+    for pair in sets:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            err_console.print(f"[bold red]invalid:[/] --set wants Field=value, got {pair!r}")
+            raise typer.Exit(2)
+        fields[key.strip()] = value
+    return fields
+
+
+def _expect(text: list[str], absent: list[str], url: str, no_errors: bool) -> dict | None:
+    exp: dict = {}
+    if text:
+        exp["text_contains"] = list(text)
+    if absent:
+        exp["text_absent"] = list(absent)
+    if url:
+        exp["url_contains"] = url
+    if no_errors:
+        exp["no_errors"] = True
+    return exp or None
+
+
+def _records(path: str) -> list[dict]:
+    """Rows for data entry: a JSON array of objects, or a CSV with a header."""
+    import csv
+
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            if path.lower().endswith(".csv"):
+                rows = [dict(r) for r in csv.DictReader(fh)]
+            else:
+                rows = jsonlib.load(fh)
+    except (OSError, ValueError) as exc:
+        err_console.print(f"[bold red]invalid:[/] {path}: {exc}")
+        raise typer.Exit(2)
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        err_console.print("[bold red]invalid:[/] records must be a non-empty list of objects")
+        raise typer.Exit(2)
+    return rows
+
+
+def _label(field: dict, *keys: str) -> str:
+    """A field's name as a person reads it: the page's own ``*`` or ``:``
+    decoration is dropped (the listing marks a required field itself)."""
+    for k in keys or ("label", "name", "key", "ref"):
+        text = str(field.get(k) or "").strip()
+        if text:
+            return _esc(text.rstrip(" *:").strip() or text)
+    return ""
+
+
+def _print_fill(res: dict) -> None:
+    """One fill result, as a person reads it."""
+    filled = res.get("filled") or []
+    console.print(f"[bold]filled[/] {len(filled)} field{'s' if len(filled) != 1 else ''}"
+                  + (f" · tab {res['tab']}" if res.get("tab") else ""))
+    for f in filled:
+        if isinstance(f, dict):
+            console.print(f"  [green]✓[/] {_label(f, 'label', 'key')}"
+                          f" [dim]{_esc(str(f.get('ref', '')))}[/]")
+    for f in res.get("skipped") or []:
+        if isinstance(f, dict):
+            console.print(f"  [yellow]![/] not set: {_esc(str(f.get('key', '')))}"
+                          f" [dim]{_esc(str(f.get('why', ''))[:200])}[/]")
+    for f in res.get("errors") or []:
+        if isinstance(f, dict):
+            console.print(f"  [red]✗[/] {_label(f, 'label', 'ref')}"
+                          f" [dim]{_esc(str(f.get('message', ''))[:200])}[/]")
+    if res.get("missing_required"):
+        console.print("  [yellow]required and empty:[/] "
+                      + _esc(", ".join(str(x) for x in res["missing_required"])[:300]))
+    if res.get("captcha"):
+        console.print("  [yellow]the page shows a CAPTCHA: a person must solve it[/]")
+    if res.get("submitted"):
+        r = res.get("result") or {}
+        console.print(f"[bold]submitted[/] -> {_esc(str(r.get('url', '')))}"
+                      f" [dim]{_esc(str(r.get('title', ''))[:80])}[/]")
+        for e in r.get("errors") or []:
+            msg = e.get("message") if isinstance(e, dict) else e
+            console.print(f"  [red]page error:[/] {_esc(str(msg)[:200])}")
+    if res.get("expect_ok") is not None:
+        console.print("[bold]checks[/] " + ("[green]pass[/]" if res["expect_ok"] else "[red]fail[/]"))
+        for x in res.get("expect_failed") or []:
+            console.print(f"  [red]✗[/] {_esc(str(x)[:200])}")
+    if res.get("screenshot"):
+        console.print(f"[dim]screenshot: {_esc(str(res['screenshot']))}[/]")
+    if res.get("note"):
+        console.print(f"[dim]{_esc(str(res['note'])[:400])}[/]")
+    if res.get("error"):
+        err_console.print(f"[bold red]error:[/] {_esc(str(res['error'])[:300])}")
+
+
+def _fill_failed(res: dict) -> bool:
+    return (not res.get("ok", True)) or res.get("expect_ok") is False
+
+
+@form_app.command("inspect")
+def form_inspect_cmd(
+    url: str = typer.Argument(..., help="Page that holds the form."),
+    warm_session: bool = typer.Option(False, "--warm", help="Use a pre-warmed browser session."),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """List the forms on a page and every field in them."""
+    s = _settings(None, False)
+
+    async def go():
+        async with Engine(s) as eng:
+            res = await eng.form_inspect(url, warm=warm_session)
+            if json_out:
+                _emit_json(jsonlib.dumps(res, default=str))
+            else:
+                if res.get("error"):
+                    err_console.print(f"[bold red]error:[/] {_esc(str(res['error'])[:300])}")
+                console.print(f"[bold]{_esc(str(res.get('title') or url))}[/] "
+                              f"[dim]{_esc(str(res.get('url') or ''))}[/]")
+                def show(fields: list, submits: list) -> None:
+                    for f in fields or []:
+                        opts = f.get("options") or []
+                        console.print(
+                            f"  [cyan]{_esc(str(f.get('ref', '')))}[/] "
+                            f"{_label(f, 'label', 'name')}"
+                            f"{' *' if f.get('required') else ''} "
+                            f"[dim]{_esc(str(f.get('type', '')))}"
+                            + (f" = {_esc(str(f.get('value'))[:40])}" if f.get("value") else "")
+                            + (f" [{len(opts)} options]" if opts else "") + "[/]")
+                    for b in submits or []:
+                        console.print(f"  [magenta]{_esc(str(b.get('ref', '')))}[/] "
+                                      f"[dim]button[/] {_esc(str(b.get('text', ''))[:60])}")
+
+                for fm in res.get("forms") or []:
+                    console.print(f"\n[bold]form {fm.get('form', '')}[/] "
+                                  f"[dim]{_esc(str(fm.get('name') or fm.get('id') or ''))} "
+                                  f"{_esc(str(fm.get('method', '')))} "
+                                  f"{_esc(str(fm.get('action', ''))[:80])}[/]")
+                    show(fm.get("fields"), fm.get("submits"))
+                if res.get("loose_fields") or res.get("loose_submits"):
+                    console.print("\n[bold]outside any form[/]")
+                    show(res.get("loose_fields"), res.get("loose_submits"))
+                if res.get("captcha"):
+                    console.print("[yellow]the page shows a CAPTCHA[/]")
+                if res.get("tab"):
+                    # The tab closes with this command: the id only matters in --json.
+                    console.print("[dim]* required[/]")
+            if not res.get("ok", True):
+                raise typer.Exit(1)
+
+    _run(go())
+
+
+@form_app.command("fill")
+def form_fill_cmd(
+    url: str = typer.Argument(..., help="Page that holds the form."),
+    sets: list[str] = typer.Option([], "--set", "-s", help='A field: "Email=a@b.co". Repeat.'),
+    data: str = typer.Option("", "--data", help="JSON file with one field -> value object."),
+    submit: bool = typer.Option(False, "--submit", help="Submit after filling."),
+    mode: str = typer.Option("", "--mode", help="fast | human."),
+    warm_session: bool = typer.Option(False, "--warm", help="Use a pre-warmed browser session."),
+    form: str = typer.Option("", "--form", help="Which form, when the page has several."),
+    expect_text: list[str] = typer.Option([], "--expect-text",
+                                          help="QA: text the page must show after the submit."),
+    expect_absent: list[str] = typer.Option([], "--expect-absent",
+                                            help="QA: text the page must not show."),
+    expect_url: str = typer.Option("", "--expect-url", help="QA: the new URL must contain this."),
+    no_errors: bool = typer.Option(False, "--no-errors",
+                                   help="QA: the page must show no validation error."),
+    wait_ms: int = typer.Option(5000, "--wait-ms", min=0, max=60000),
+    screenshot: str = typer.Option("", "--screenshot", help="Save a PNG of the result here."),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Fill one form in one step. Exit code 1 when a fill or a check fails."""
+    s = _settings(None, False)
+    fields = _field_pairs(sets, data)
+    if not fields:
+        err_console.print("[bold red]invalid:[/] give at least one --set or a --data file")
+        raise typer.Exit(2)
+    expect = _expect(expect_text, expect_absent, expect_url, no_errors)
+
+    async def go():
+        async with Engine(s) as eng:
+            res = await eng.form_fill(
+                fields, url=url, form=form.strip() or None, submit=submit,
+                mode=mode.strip().lower(), warm=warm_session, wait_ms=wait_ms,
+                expect=expect, screenshot=screenshot)
+            if json_out:
+                _emit_json(jsonlib.dumps(res, default=str))
+            else:
+                _print_fill(res)
+            if _fill_failed(res):
+                raise typer.Exit(1)
+
+    _run(go())
+
+
+@form_app.command("batch")
+def form_batch_cmd(
+    url: str = typer.Argument(..., help="Page that holds the form."),
+    records: str = typer.Argument(..., help="Rows: a JSON array of objects, or a CSV with a header."),
+    no_submit: bool = typer.Option(False, "--no-submit", help="Fill only: a dry run."),
+    mode: str = typer.Option("", "--mode", help="fast | human."),
+    warm_session: bool = typer.Option(False, "--warm", help="Use a pre-warmed browser session."),
+    form: str = typer.Option("", "--form", help="Which form, when the page has several."),
+    expect_text: list[str] = typer.Option([], "--expect-text"),
+    expect_absent: list[str] = typer.Option([], "--expect-absent"),
+    expect_url: str = typer.Option("", "--expect-url"),
+    no_errors: bool = typer.Option(False, "--no-errors"),
+    keep_going: bool = typer.Option(False, "--keep-going", help="Do not stop at a failed row."),
+    limit: int = typer.Option(50, "--limit", min=1, max=1000),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Data entry: submit the form once per row of a JSON or CSV file."""
+    s = _settings(None, False)
+    rows = _records(records)
+    expect = _expect(expect_text, expect_absent, expect_url, no_errors)
+
+    async def go():
+        async with Engine(s) as eng:
+            res = await eng.form_fill_many(
+                url, rows, form=form.strip() or None, submit=not no_submit,
+                mode=mode.strip().lower(), warm=warm_session, expect=expect,
+                stop_on_error=not keep_going, limit=limit)
+            if json_out:
+                _emit_json(jsonlib.dumps(res, default=str))
+            else:
+                for row in res.get("rows") or []:
+                    mark = "[green]✓[/]" if row.get("ok") else "[red]✗[/]"
+                    console.print(
+                        f"  {mark} row {int(row.get('index', 0)) + 1}"
+                        + (f" -> {_esc(str(row.get('url', ''))[:80])}" if row.get("submitted") else "")
+                        + "".join(f"\n      [red]{_esc(str(e)[:160])}[/]"
+                                  for e in row.get("errors") or []))
+                console.print(
+                    f"[bold]{res.get('submitted', 0)}[/] of {res.get('total', len(rows))} submitted, "
+                    f"{res.get('failed', 0)} failed · {float(res.get('elapsed_s', 0) or 0):.1f}s")
+                if res.get("note"):
+                    console.print(f"[dim]{_esc(str(res['note'])[:400])}[/]")
+                if res.get("error"):
+                    err_console.print(f"[bold red]error:[/] {_esc(str(res['error'])[:300])}")
+            if not res.get("ok", True):
+                raise typer.Exit(1)
+
+    _run(go())
+
+
+# ── Site login: `searchio login add|list|remove|run|open|status|logout` ──────
+from .login_cli import login_app  # noqa: E402
+
+app.add_typer(login_app, name="login")
+
+# ── Recorded flows: `searchio record`, `searchio flow list|show|run|delete|rename` ──
+from .flows_cli import flow_app, record_cmd  # noqa: E402
+
+app.add_typer(flow_app, name="flow")
+app.command("record")(record_cmd)
 
 
 @app.command()

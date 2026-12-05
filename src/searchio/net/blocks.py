@@ -20,6 +20,7 @@ Chromium just fails slower.
 
 from __future__ import annotations
 
+import html as _html
 import re
 from dataclasses import dataclass
 
@@ -29,6 +30,15 @@ _VENDOR_HEADERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("cloudflare", ("cf-mitigated", "cf-chl-bypass")),
     ("datadome", ("x-datadome", "x-dd-b")),
     ("incapsula", ("x-iinfo",)),
+    # PerimeterX stamps its own block page (live: zillow.com, 2026-12-04: a
+    # 403 with this header and no cookie was an anonymous http_403).
+    ("perimeterx", ("x-px-blocked",)),
+    # Kasada stamps its token headers on what it serves (live sweep,
+    # 2026-12-04: chewy.com, hyatt.com, realtor.com). They ride good 200s too
+    # (kayak.com), so like every entry here this names, it does not judge.
+    ("kasada", ("x-kpsdk-ct", "x-kpsdk-cd")),
+    # AWS WAF says what it did: ``x-amzn-waf-action: challenge`` / ``captcha``.
+    ("awswaf", ("x-amzn-waf-action",)),
     ("akamai", ("x-akamai-transformed",)),
 )
 
@@ -37,6 +47,8 @@ _VENDOR_COOKIES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("datadome", ("datadome",)),
     ("perimeterx", ("_px", "_pxhd", "_pxvid")),
     ("akamai", ("_abck", "bm_sz", "ak_bmsc")),
+    ("kasada", ("kp_uidz",)),
+    ("awswaf", ("aws-waf-token",)),
 )
 
 # Vendor signatures that appear in the BODY, not headers or cookies. Used only
@@ -50,13 +62,36 @@ _VENDOR_BODY: tuple[tuple[str, tuple[str, ...]], ...] = (
     # still reported vendor None, so the ladder recorded an anonymous
     # http_403 where a PerimeterX block -- actionable by the challenge
     # browser -- was owed).
-    ("perimeterx", ("perimeterx_challenge",)),
+    # Its captcha page (5.8 KB on zillow.com) names itself in markup only.
+    ("perimeterx", ("perimeterx_challenge", "_pxappid", "px-captcha")),
+    ("datadome", ("captcha-delivery.com",)),
+    # Cloudflare's challenge page configures itself inline. A browser
+    # sidecar's reply carries the page but not the response headers.
+    ("cloudflare", ("_cf_chl_opt",)),
+    # Kasada's challenge is a bootstrap script and nothing else (679 bytes on
+    # chewy.com): ``window.KPSDK={}`` and its ``ips.js`` loader.
+    ("kasada", ("window.kpsdk", "/ips.js?")),
+    # AWS WAF's challenge page (booking.com, similarweb.com: a 202 with no
+    # visible text) sets these inline before loading challenge.js.
+    ("awswaf", ("awswafcookiedomainlist", "window.gokuprops")),
+    # Amazon's own robot page: a 503 (or a 200 captcha) whose first bytes are
+    # an HTML comment addressed to whoever wrote the client.
+    ("amazon", ("automated access to amazon data",)),
+    # Akamai Bot Manager's challenge pages (see _BLOCK_MARKUP).
+    ("akamai", ("sec-if-cpt-container", "sec-cpt-if")),
+    # F5 (Shape) interstitial: one obfuscated script, no text (nordstrom.com).
+    ("f5", ("istlwashere",)),
 )
 
 
 def _identify_vendor_body(body: str) -> str | None:
     """Vendor from an unambiguous self-naming string on a SMALL response."""
-    if len(body) > 4000:
+    if len(body) > 16000:
+        return None
+    if len(body) > 4000 and len(visible_text(body)[:601]) > 600:
+        # Between the two sizes only a page that is all markup counts: a
+        # captcha page is scripts with a line of text (zillow's is 5.8 KB),
+        # and prose that mentions the vendor is a document.
         return None
     low = body.lower()
     for vendor, markers in _VENDOR_BODY:
@@ -76,6 +111,10 @@ _BLOCK_MARKERS_STRONG: tuple[str, ...] = (
     "attention required! | cloudflare",
     "request unsuccessful. incapsula incident",
     "access to this page has been denied",
+    # A customer-branded Cloudflare challenge (crunchbase.com: <title>One
+    # moment, please...</title>, 133 characters of text). Its 403 is a block
+    # by status; the same page under a 200 read as content.
+    "we must verify your session before you can proceed",
 )
 
 # Markers that live in markup rather than visible text -- a challenge widget
@@ -99,7 +138,40 @@ _BLOCK_MARKUP: tuple[str, ...] = (
     # Anubis (proof-of-work wall; Arch wiki, many forges): a 200 whose only
     # words are "Making sure you're not a bot!" -- read as the page before.
     'id="anubis_challenge"',
+    # Live sweep, 2026-12-04 (90 sites, cheap tiers). Each of these answered
+    # 2xx with a page that is only the vendor's challenge, and was read as a
+    # thin page -- the wrong bookkeeping, no vendor for the rescue policy,
+    # and (where a line of text survived) a candidate for accepted_thin.
+    # Akamai Bot Manager, behavioral challenge: 2.4-2.8 KB whose only words
+    # are "Powered and protected by ... Privacy" (lowes, macys, kohls, aa,
+    # marriott, adidas, apartments, loopnet, homes at tier 1).
+    "sec-if-cpt-container",
+    # Akamai Bot Manager, proof-of-work challenge: <title>Challenge
+    # Validation</title> around an iframe (vividseats.com).
+    "sec-cpt-if",
+    # AWS WAF challenge page: 202, zero visible text (booking.com,
+    # similarweb.com).
+    "awswafcookiedomainlist",
+    "window.gokuprops",
+    # Amazon's robot page (also the 200 "enter the characters" captcha).
+    "automated access to amazon data",
+    # F5 (Shape) interstitial: 250 KB of one script, zero text (nordstrom.com).
+    "istlwashere",
 )
+
+#: Which vendor a markup signature belongs to, for a response whose headers
+#: and cookies named nobody (booking.com's AWS WAF page carries no AWS header).
+_MARKUP_VENDOR: dict[str, str] = {
+    "px-captcha": "perimeterx",
+    "captcha-delivery.com": "datadome",
+    "cf-browser-verification": "cloudflare",
+    "sec-if-cpt-container": "akamai",
+    "sec-cpt-if": "akamai",
+    "awswafcookiedomainlist": "awswaf",
+    "window.gokuprops": "awswaf",
+    "automated access to amazon data": "amazon",
+    "istlwashere": "f5",
+}
 
 #: <title> signatures of a wall. The title is the vendor's own label, so it
 #: counts at any page size (a padded challenge page is still the wall).
@@ -262,9 +334,57 @@ def identify_vendor(headers: dict[str, str], cookies: str = "") -> str | None:
     for vendor, names in _VENDOR_COOKIES:
         if any(n in blob for n in names):
             return vendor
-    if "cloudflare" in low.get("server", "").lower() or "cf-ray" in low:
+    server = low.get("server", "").lower()
+    if "cloudflare" in server or "cf-ray" in low:
         return "cloudflare"
+    if server.startswith(("akamaighost", "akamainetstorage")):
+        # The edge answered by itself (an origin's reply keeps the origin's
+        # Server header): ten of the sweep's unsigned 403s were these.
+        return "akamai"
     return None
+
+
+def _akamai_edge_page(body: str) -> bool:
+    """Akamai's own refusal page on a small body: the errors.edgesuite.net
+    link or the dotted reference. The edge writes them as character entities
+    (``Reference&#32;&#35;18&#46;ea3d...``), so the body is unescaped first."""
+    if len(body) > 16000:
+        return False
+    text = _html.unescape(body)
+    return "errors.edgesuite.net" in text.lower() or bool(_EDGE_REF.search(text))
+
+
+#: Words that make a nearly empty 429 a captcha page rather than a throttle.
+_THROTTLE_WALL_WORDS: tuple[str, ...] = ("captcha", "human or a bot", "are you a robot",
+                                         "not a robot", "verify you are")
+
+
+def _throttle_is_wall(vendor: str | None, headers: dict[str, str], body: str) -> bool:
+    """Whether a 429 is an anti-bot challenge rather than a rate limit.
+
+    Three vendors answer a refused visitor with 429 (live sweep, 2026-12-04):
+    PerimeterX's captcha page (wayfair.com), Kasada's script bootstrap
+    (chewy.com, hyatt.com, realtor.com) and the Akamai-fronted "Bot or Not?"
+    captcha (expedia.com, hotels.com, vrbo.com). A throttle names no vendor
+    and asks for nothing; these name one AND carry a challenge widget. Both
+    halves are required, so a plain "Too Many Requests" stays an honest
+    http_429 -- and so does a vendor's own rate-limit notice (Cloudflare's
+    error 1015 is titled "Access denied"; a denial is not a challenge).
+    """
+    if not vendor:
+        return False
+    head = body[:65536].lower()
+    if vendor == "kasada":
+        return "kpsdk" in head or "/ips.js" in head
+    # A captcha page is nearly empty: a title and a line (127 characters on
+    # the 124 KB hotels.com page).
+    text = visible_text(body)[:801].lower()
+    if len(text) > 800 or "rate limit" in text or "too many requests" in text:
+        return False
+    if any(m in head for m in _BLOCK_MARKUP):
+        return True
+    low = body[:262144].lower()
+    return any(w in low for w in _THROTTLE_WALL_WORDS)
 
 
 def _looks_like_challenge(body: str, headers: dict[str, str]) -> bool:
@@ -310,6 +430,16 @@ def classify(
     ctype = (content_type or headers.get("content-type", "")).lower()
 
     # ── Status ───────────────────────────────────────────────────────────────
+    if status == 401 and len(body) < 16000:
+        # DataDome answers a refused visitor with 401, not 403 (live:
+        # reuters.com, 2026-12-04: `x-datadome: protected`, a 774-byte body
+        # loading captcha-delivery.com). Read as "this page needs a login",
+        # the fetch ended as no usable content and no other identity was
+        # tried. A small 401 that carries a wall signature is a wall; a 401
+        # without one is still a login.
+        wall = vendor or _identify_vendor_body(body)
+        if wall and _looks_like_challenge(body, headers):
+            return Verdict(False, blocked=True, vendor=wall, reason="http_401_challenge")
     if status in (401, 402, 407):
         return Verdict(False, reason=f"auth_required_{status}", vendor=vendor)
     if status in (403,):
@@ -320,19 +450,35 @@ def classify(
         # is stamped with a vendor the rescue policy can act on.
         if vendor is None:
             vendor = _identify_vendor_body(body)
+        if vendor is None and _akamai_edge_page(body):
+            # Akamai's "Access Denied ... Reference #18.x" with every header
+            # stripped (aa.com, carmax.com, homes.com).
+            vendor = "akamai"
         return Verdict(False, blocked=True, vendor=vendor, reason=f"http_{status}")
     if status == 429:
+        wall = vendor or _identify_vendor_body(body)
+        if _throttle_is_wall(wall, headers, body):
+            return Verdict(False, blocked=True, vendor=wall, reason="http_429_challenge")
         # A rate limit is an instruction (Retry-After), not a wall: booting
         # a challenge browser at it both wastes the render and hammers the
         # origin harder -- the bug-10 class in a polite costume. Refuse
         # honestly, no rescue.
         return Verdict(False, reason="http_429", vendor=vendor)
-    if status == 503 and vendor and _looks_like_challenge(body, headers):
+    if status == 503:
         # 503 from a WAF is a challenge; 503 from an origin is an outage --
         # and a CDN-fronted origin that is DOWN answers 503 with the vendor's
         # headers too (rider, iteration 59): only a body carrying a challenge
         # signature is a challenge, the rest is an outage no rescue can fix.
-        return Verdict(False, blocked=True, vendor=vendor, reason="http_503_challenge")
+        # A vendor that names itself only in a small body counts as named
+        # (amazon.com's robot page: 2.6 KB, no header, no cookie).
+        wall = vendor or _identify_vendor_body(body)
+        if wall and _looks_like_challenge(body, headers):
+            return Verdict(False, blocked=True, vendor=wall, reason="http_503_challenge")
+    if headers.get("x-amzn-waf-action", "").strip().lower() in ("challenge", "captcha"):
+        # AWS WAF states its action: 202 for the silent challenge, 405 for
+        # the captcha. Neither is the page (similarweb.com, 2026-12-04).
+        return Verdict(False, blocked=True, vendor="awswaf",
+                       reason=f"waf_action:{headers['x-amzn-waf-action'].strip().lower()}")
     if not 200 <= status < 300:
         return Verdict(False, reason=f"http_{status}", vendor=vendor)
 
@@ -377,7 +523,8 @@ def classify(
         for m in _BLOCK_MARKUP:
             if m in blow:
                 return Verdict(
-                    False, blocked=True, vendor=vendor, reason=f"widget:{m}", text_len=n
+                    False, blocked=True, vendor=vendor or _MARKUP_VENDOR.get(m),
+                    reason=f"widget:{m}", text_len=n
                 )
 
     # ── Bot walls ────────────────────────────────────────────────────────────

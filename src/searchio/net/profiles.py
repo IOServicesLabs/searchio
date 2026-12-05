@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS domains (
     last_seen  REAL NOT NULL,
     rps        REAL NOT NULL DEFAULT 0.75
 );
+CREATE TABLE IF NOT EXISTS render_first (
+    domain   TEXT PRIMARY KEY,
+    until    REAL NOT NULL,
+    learned  REAL NOT NULL,
+    hits     INTEGER NOT NULL DEFAULT 1
+);
 """
 
 # One in this many fetches to a tier-pinned domain retries the cheap path.
@@ -65,6 +71,10 @@ class DomainStore:
         self.enabled = enabled
         self._db: sqlite3.Connection | None = None
         self._mem: dict[str, DomainProfile] = {}
+        #: render_first memo: host -> wall-clock expiry (0.0 = known absent),
+        #: read through from sqlite once per host and re-read every minute so
+        #: a second process's lesson (or its unlearn) is picked up.
+        self._rf: dict[str, tuple[float, float]] = {}
         #: sqlite failures degrade to the in-memory layer and are counted,
         #: never raised (bug 71): record_success/record_block run outside
         #: any try in the ladder, right after a successful fetch.
@@ -161,6 +171,83 @@ class DomainStore:
         # This tier is not enough for this host; next time start above it.
         p.min_tier = max(p.min_tier, min(tier + 1, 2))
         self.save(p)
+
+    # ── render-first memo ────────────────────────────────────────────────────
+    # "Only the real-browser render serves this host." min_tier cannot say it:
+    # tier 2 is two rungs (the engine, then the challenge browser), and a host
+    # pinned at 2 still paid the engine's refused attempt on every read.
+
+    _RF_REREAD_S = 60.0
+
+    def render_first(self, domain: str) -> bool:
+        """Whether ``domain`` opens on the real-browser render right now."""
+        now = time.time()
+        hit = self._rf.get(domain)
+        if hit is None or (self._db is not None and now - hit[1] > self._RF_REREAD_S):
+            until = hit[0] if hit is not None else 0.0
+            if self._db is not None:
+                try:
+                    row = self._db.execute(
+                        "SELECT until FROM render_first WHERE domain = ?", (domain,)).fetchone()
+                    until = _as_float(row[0], 0.0) if row else 0.0
+                except sqlite3.Error as exc:
+                    self._fail(exc, "render-first memo read as absent")
+            hit = (until, now)
+            self._rf[domain] = hit
+            while len(self._rf) > 2048:
+                self._rf.pop(next(iter(self._rf)))
+        return hit[0] > now
+
+    def note_render_first(self, domain: str, ttl_s: float) -> None:
+        """Remember for ``ttl_s`` that only the render got ``domain`` through."""
+        if ttl_s <= 0:
+            return
+        now = time.time()
+        self._rf[domain] = (now + ttl_s, now)
+        if not self._db:
+            return
+        try:
+            self._db.execute(
+                "INSERT INTO render_first (domain, until, learned, hits) VALUES (?,?,?,1) "
+                "ON CONFLICT(domain) DO UPDATE SET until = excluded.until, hits = hits + 1",
+                (domain, now + ttl_s, now))
+            self._db.commit()
+        except sqlite3.Error as exc:
+            self._fail(exc, "render-first memo write dropped")
+            try:
+                self._db.rollback()
+            except sqlite3.Error:
+                pass
+
+    def forget_render_first(self, domain: str) -> bool:
+        """Drop the memo; True when one was in force."""
+        was = self.render_first(domain)
+        self._rf[domain] = (0.0, time.time())
+        if not self._db:
+            return was
+        try:
+            cur = self._db.execute("DELETE FROM render_first WHERE domain = ?", (domain,))
+            self._db.commit()
+            was = was or bool(cur.rowcount)
+        except sqlite3.Error as exc:
+            self._fail(exc, "render-first memo delete dropped")
+            try:
+                self._db.rollback()
+            except sqlite3.Error:
+                pass
+        return was
+
+    def render_first_hosts(self) -> list[str]:
+        """Hosts whose memo is in force (diagnostics)."""
+        now = time.time()
+        if not self._db:
+            return sorted(d for d, (until, _) in self._rf.items() if until > now)
+        try:
+            return [r[0] for r in self._db.execute(
+                "SELECT domain FROM render_first WHERE until > ? ORDER BY domain", (now,)).fetchall()]
+        except sqlite3.Error as exc:
+            self._fail(exc, "render-first listing unavailable")
+            return []
 
     def start_tier(self, domain: str, ceiling: int) -> int:
         """Which tier to begin at for this domain."""

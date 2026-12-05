@@ -38,6 +38,7 @@ on that site uses the platform jar. The natural future seam is the
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -71,6 +72,38 @@ PUBLIC_SUFFIXES: frozenset[str] = frozenset({
     "github.io", "herokuapp.com", "azurewebsites.net", "cloudfront.net",
     "amazonaws.com", "netlify.app", "vercel.app", "pages.dev", "workers.dev",
 })
+
+
+#: Site login: where sessions made by searchio's own sign-ins live, under the
+#: state dir. One Playwright ``storage_state`` file per site plus a
+#: ``searchio`` block (site, method, created_at, login_url, user_agent).
+LOCAL_DIR = "site-sessions"
+_LOCAL_STAT_S = 2.0
+
+
+def _is_loopback(host: str) -> bool:
+    h = host.lower().strip("[]")
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _to_playwright(c: dict, *, dotted: bool = False) -> dict:
+    """An internal record as a Playwright ``storage_state`` cookie. With
+    ``dotted`` a domain cookie keeps its leading dot, so the host-only flag
+    survives a round trip through a file."""
+    dom = str(c.get("domain") or "")
+    rec = {"name": c["name"], "value": c["value"],
+           "domain": ("." + dom) if dotted and dom and not c.get("host_only") else dom,
+           "path": c.get("path") or "/",
+           "secure": bool(c.get("secure")),
+           "httpOnly": bool(c.get("http_only"))}
+    if c.get("expires") is not None:
+        rec["expires"] = c["expires"]
+    return rec
 
 
 def _domain_matches(host: str, domain: str) -> bool:
@@ -269,6 +302,21 @@ class SiteSession:
     planted_names: frozenset[str]   # names present at load (logged-out guard)
     ua: str = ""                    # pinned UA, frozen by the store on first use
     _wb_hash: str = field(default="", repr=False)  # last write-back content hash
+    # Site login (searchio.login): a session the user's own sign-in made.
+    local: bool = False             # lives in <state_dir>/site-sessions, not the cloud dir
+    method: str = ""                # scripted | by_hand | flow | profile
+    created_at: float = 0.0         # epoch seconds of the sign-in
+    login_url: str = ""
+    origins: list[dict] = field(default_factory=list, repr=False)  # localStorage, browser tier only
+
+    @property
+    def eager(self) -> bool:
+        """Attach from the first request, not only after a wall. The cloud's
+        jars are shared platform accounts and wait for a wall; a session the
+        user signed in for is theirs, and a members page that answers a
+        logged-out visit with a redirect to its login form is not a wall any
+        classifier sees."""
+        return self.local
 
     def names(self) -> frozenset[str]:
         return frozenset(str(c.get("name") or "") for c in self.cookies)
@@ -292,6 +340,11 @@ class SessionStore:
         self.errors = 0
         self._lock = threading.RLock()
         self._dir = Path(sessions_dir) if sessions_dir else None
+        #: Site login: sessions searchio's own sign-ins made. Scanned before
+        #: the cloud directory, so a local session owns its site's key.
+        self._local = Path(state_dir) / LOCAL_DIR
+        self._local_seen = False
+        self._local_checked = float("-inf")
         self._sessions: dict[str, SiteSession] = {}   # key -> session
         self._files: dict[Path, tuple[float, str]] = {}  # path -> (mtime, key)
         self._key_owner: dict[str, Path] = {}  # key -> the file that owns it
@@ -307,7 +360,19 @@ class SessionStore:
 
     @property
     def enabled(self) -> bool:
-        return self._dir is not None
+        return self._dir is not None or self._has_local()
+
+    def _has_local(self) -> bool:
+        """Whether the local (site login) directory exists. Looked at every
+        couple of seconds at most: this sits on every fetch's path."""
+        now = time.monotonic()
+        if now - self._local_checked >= _LOCAL_STAT_S:
+            self._local_checked = now
+            try:
+                self._local_seen = self._local.is_dir()
+            except OSError:
+                self._local_seen = False
+        return self._local_seen
 
     @property
     def sites(self) -> int:
@@ -323,7 +388,8 @@ class SessionStore:
         otherwise the first session (in sorted-filename order) whose jar
         domain-matches -- deterministic, so same-jar collisions (x.com vs
         twitter.com) resolve either way."""
-        if self._dir is None:
+        local = self._has_local()
+        if self._dir is None and not local:
             return None
         with self._lock:
             self._rescan()
@@ -344,11 +410,14 @@ class SessionStore:
         values in place), deleted files dropped. Called under the lock."""
         try:
             on_disk: dict[Path, float] = {}
-            for p in sorted(self._dir.glob("*.json")):
-                try:
-                    on_disk[p] = p.stat().st_mtime
-                except OSError:
-                    self.errors += 1
+            for folder in (self._local if self._local_seen else None, self._dir):
+                if folder is None:
+                    continue
+                for p in sorted(folder.glob("*.json")):
+                    try:
+                        on_disk[p] = p.stat().st_mtime
+                    except OSError:
+                        self.errors += 1
         except OSError:
             # Directory vanished (volume unmounted?): everything stops
             # matching until it comes back -- "no sessions", not an error.
@@ -413,7 +482,13 @@ class SessionStore:
                         type(e).__name__)
             return None
         swarmio = doc.get("swarmio") if isinstance(doc.get("swarmio"), dict) else {}
-        key = next((str(c["domain"]) for c in cookies if c.get("domain")), "")
+        # Site login: only a file in OUR directory may claim the local block
+        # (a cloud file that carried one would otherwise turn itself eager).
+        own = doc.get("searchio") if isinstance(doc.get("searchio"), dict) else {}
+        local = bool(own) and path.parent == self._local
+        key = _norm_domain(str(own.get("site") or "")) if local else ""
+        if not key:
+            key = next((str(c["domain"]) for c in cookies if c.get("domain")), "")
         if not key:
             key = path.stem
         sess = SiteSession(
@@ -428,6 +503,22 @@ class SessionStore:
         # Carry a frozen pin across restarts; the cloud rewrites its file
         # but never our pin store.
         sess.ua = str(self._pins.get(key) or "")
+        if local:
+            sess.local = True
+            sess.method = str(own.get("method") or "")[:40]
+            sess.login_url = str(own.get("login_url") or "")[:2000]
+            try:
+                sess.created_at = float(own.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                sess.created_at = 0.0
+            raw_origins = doc.get("origins")
+            sess.origins = [o for o in raw_origins if isinstance(o, dict)] if isinstance(
+                raw_origins, list) else []
+            # The browser that signed in is the identity the cookies belong
+            # to: its user agent is the site's pin, not a persona's.
+            ua = str(own.get("user_agent") or "")
+            if ua:
+                sess.ua = ua
         return sess
 
     # ── attaching ────────────────────────────────────────────────────────────
@@ -449,7 +540,9 @@ class SessionStore:
         never ride plaintext) and only when it actually has a live cookie
         for this URL."""
         parts = urlsplit(url)
-        if parts.scheme != "https":
+        # Loopback is the one plaintext exception, as in a browser's "secure
+        # context" rule: the bytes never leave this machine.
+        if parts.scheme != "https" and not _is_loopback(parts.hostname or ""):
             return False
         return bool(self.cookie_header(sess, parts.hostname or "", parts.scheme))
 
@@ -569,6 +662,10 @@ class SessionStore:
         skip; over the cloud's per-jar cap -> skip; content unchanged since
         the last write-back -> skip."""
         with self._lock:
+            if sess.local:
+                # A session searchio's own sign-in made has no vault row: the
+                # rotation goes back into its own file.
+                return self._persist_local(sess)
             if not sess.platform:
                 return False
             names = sess.names()
@@ -617,6 +714,169 @@ class SessionStore:
             log.info("sessions: write-back queued for %s (%d cookies)",
                      sess.key, len(live))
             return True
+
+    # ── site login: sessions searchio's own sign-ins made ────────────────────
+
+    def _local_path(self, site: str) -> Path:
+        return self._local / f"{_norm_domain(site)}.json"
+
+    def _local_doc(self, sess: SiteSession, cookies: list[dict]) -> bytes:
+        doc = {
+            "cookies": [_to_playwright(c, dotted=True) for c in cookies],
+            "origins": list(sess.origins),
+            "searchio": {"site": sess.key, "method": sess.method,
+                         "created_at": sess.created_at, "login_url": sess.login_url,
+                         "user_agent": sess.ua},
+        }
+        return json.dumps(doc, separators=(",", ":")).encode()
+
+    def save_login(self, site: str, state: dict, *, method: str, login_url: str = "",
+                   user_agent: str = "", created_at: float | None = None) -> SiteSession | None:
+        """Keep a signed-in browser's ``storage_state`` as the site's session.
+
+        Only the site's own cookies (and its origins' localStorage) are kept:
+        the artifact is the whole browser jar, and another site's cookies have
+        no business in this site's file. Returns the stored session, or None
+        when the state holds no live cookie for the site or the write failed.
+        Never raises, and never logs a value."""
+        key = _norm_domain(site)
+        if not key or not isinstance(state, dict):
+            return None
+        now = time.time()
+        raw = state.get("cookies")
+        cookies = [c for c in _site_records(_normalize_playwright(raw if isinstance(raw, list) else []), key)
+                   if not _expired(c, now)][:_MAX_COOKIES]
+        if not cookies:
+            return None
+        origins = []
+        for o in (state.get("origins") if isinstance(state.get("origins"), list) else []):
+            if not isinstance(o, dict):
+                continue
+            try:
+                host = _norm_domain(urlsplit(str(o.get("origin") or "")).hostname or "")
+            except ValueError:
+                continue
+            if host and (host == key or host.endswith("." + key)):
+                origins.append(o)
+        path = self._local_path(key)
+        sess = SiteSession(
+            key=key, path=path, mtime=0.0, platform="", label="", cookies=cookies,
+            planted_names=frozenset(c["name"] for c in cookies),
+            ua=str(user_agent or ""), local=True, method=str(method or "")[:40],
+            created_at=now if created_at is None else float(created_at),
+            login_url=str(login_url or "")[:2000], origins=origins)
+        with self._lock:
+            try:
+                self._local.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(self._local, 0o700)
+                except OSError:
+                    pass
+                _atomic_write(path, self._local_doc(sess, cookies))
+                sess.mtime = path.stat().st_mtime
+            except OSError:
+                self.errors += 1
+                log.warning("sessions: could not save the sign-in for %s", key)
+                return None
+            self._local_seen, self._local_checked = True, time.monotonic()
+            if sess.ua:
+                # The signing-in browser's user agent is the pin from now on.
+                self._pins[key] = sess.ua
+                try:
+                    _atomic_write(self._pins_path, json.dumps(self._pins, indent=1).encode())
+                except OSError:
+                    self.errors += 1
+            # Installed directly and as the key's owner: a cloud file for the
+            # same site no longer answers for it.
+            self._files[path] = (sess.mtime, key)
+            self._key_owner[key] = path
+            self._sessions[key] = sess
+        log.info("sessions: saved a %s sign-in for %s (%d cookies)", sess.method, key, len(cookies))
+        return sess
+
+    def local_session(self, site: str) -> SiteSession | None:
+        """The session a sign-in made for exactly this site, if one is kept."""
+        key = _norm_domain(site)
+        if not self._has_local():
+            return None
+        with self._lock:
+            self._rescan()
+            sess = self._sessions.get(key)
+            return sess if sess is not None and sess.local else None
+
+    def local_sites(self) -> list[str]:
+        """Every site a sign-in session is kept for."""
+        if not self._has_local():
+            return []
+        with self._lock:
+            self._rescan()
+            return sorted(k for k, s in self._sessions.items() if s.local)
+
+    def drop_login(self, site: str) -> bool:
+        """Forget the site's signed-in session (its file and its pin)."""
+        key = _norm_domain(site)
+        path = self._local_path(key)
+        with self._lock:
+            had = False
+            try:
+                path.unlink()
+                had = True
+            except FileNotFoundError:
+                pass
+            except OSError:
+                self.errors += 1
+            sess = self._sessions.get(key)
+            if sess is not None and sess.local:
+                self._sessions.pop(key, None)
+                self._key_owner.pop(key, None)
+                had = True
+            for p in [p for p in self._files if p == path]:
+                self._files.pop(p, None)
+            # A cloud file for the same site may answer again: force its re-parse.
+            for other, (_, k2) in list(self._files.items()):
+                if k2 == key:
+                    self._files.pop(other)
+            if self._pins.pop(key, None) is not None:
+                try:
+                    _atomic_write(self._pins_path, json.dumps(self._pins, indent=1).encode())
+                except OSError:
+                    self.errors += 1
+            return had
+
+    def playwright_origins(self, sess: SiteSession) -> list[dict]:
+        """The session's per-origin localStorage, for the browser tier."""
+        with self._lock:
+            return [dict(o) for o in sess.origins]
+
+    def _persist_local(self, sess: SiteSession) -> bool:
+        """Write a local session's rotated cookies back into its own file.
+        Same guards as the cloud write-back: a jar the site logged out, an
+        all-expired jar and an unchanged jar are not written. Called under
+        the lock."""
+        if not (sess.planted_names & sess.names()):
+            log.info("sessions: %s looks logged out; not saving the rotation", sess.key)
+            return False
+        now = time.time()
+        live = [c for c in sess.cookies if not _expired(c, now)]
+        if not live or len(live) > _MAX_COOKIES:
+            return False
+        blob = self._local_doc(sess, live)
+        digest = hashlib.sha256(blob).hexdigest()
+        if digest == sess._wb_hash:
+            return False
+        try:
+            _atomic_write(sess.path, blob)
+            sess.mtime = sess.path.stat().st_mtime
+        except OSError:
+            self.errors += 1
+            return False
+        sess._wb_hash = digest
+        # The mtime bookmark moves with the write, so the next scan does not
+        # re-parse what this process just wrote.
+        for p in list(self._files):
+            if p == sess.path:
+                self._files[p] = (sess.mtime, sess.key)
+        return True
 
     def close(self) -> None:
         """Flush the pin store; pins are written eagerly too, so this is a
