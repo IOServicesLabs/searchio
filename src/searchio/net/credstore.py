@@ -69,6 +69,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .filelock import InterProcessLock
+
 log = logging.getLogger(__name__)
 
 __all__ = ["Secret", "LoginEntry", "CredStore", "CredentialError", "totp", "site_name",
@@ -360,6 +362,7 @@ class CredStore:
         self._load_failed = False
         self._encrypted: bool | None = None
         self._key_source = ""
+        self._write_lock = InterProcessLock(self.path.with_name(self.path.name + ".lock"))
 
     def __repr__(self) -> str:
         return f"CredStore(sites={len(self.sites())})"
@@ -376,12 +379,20 @@ class CredStore:
         self._checked = now
         try:
             mtime = self.path.stat().st_mtime
-        except OSError:
+        except FileNotFoundError:
             self._file, self._mtime = {}, -1.0
             self._encrypted = None
             self._key_source = ""
             self.last_error = ""
             self._load_failed = False
+            return
+        except OSError as exc:
+            # Permission, I/O and transient stat errors are not an absent file.
+            # Fail closed: a later add must not replace an unreadable vault.
+            self._file, self._mtime = {}, None
+            self._load_failed = True
+            self.last_error = f"{self.path.name} could not be inspected ({type(exc).__name__})"
+            self.errors += 1
             return
         if not force and mtime == self._mtime:
             return
@@ -400,9 +411,21 @@ class CredStore:
                 raise ValueError("no sites object")
             for raw_site, body in sites.items():
                 site = site_name(str(raw_site))
+                if site and site in entries:
+                    self.errors += 1
+                    self._load_failed = True
+                    if not self.last_error:
+                        self.last_error = (f"{self.path.name} has duplicate entries for {site}; "
+                                           "merge them before changing the store")
+                    log.warning("logins: skipping a duplicate entry (%s)", site)
+                    continue
                 entry = _entry_from_doc(site, body, "file") if site else None
                 if entry is None:
                     self.errors += 1
+                    self._load_failed = True
+                    if not self.last_error:
+                        self.last_error = (f"{self.path.name} has a malformed entry "
+                                           f"({site or 'unnamed'}); fix it before changing the store")
                     # The site name only: the body holds the secrets.
                     log.warning("logins: skipping a malformed entry (%s)", site or "unnamed")
                     continue
@@ -483,12 +506,18 @@ class CredStore:
         """The file's protection state, never its entries or key material."""
         with self._lock:
             self._load_file()
+            protected = self.protected
+            if protected is None and os.name != "nt":
+                try:
+                    protected = (self.path.stat().st_mode & 0o077) == 0
+                except OSError:
+                    pass
             return {
                 "path": str(self.path),
                 "exists": self.path.exists(),
                 "encrypted": self._encrypted,
                 "key_source": self._key_source,
-                "protected": self.protected,
+                "protected": protected,
                 "error": self.last_error,
             }
 
@@ -545,7 +574,7 @@ class CredStore:
         if entry.login_url and urlsplit(entry.login_url).scheme not in ("http", "https"):
             raise CredentialError("the login URL must start with http:// or https://")
         entry.site, entry.source = site, "file"
-        with self._lock:
+        with self._lock, self._write_lock:
             self._load_file(force=True)
             self._require_writable()
             entries = dict(self._file)
@@ -556,7 +585,7 @@ class CredStore:
     def remove(self, site: str) -> bool:
         """Remove a file entry. False when the file has none for the site."""
         key = site_name(site)
-        with self._lock:
+        with self._lock, self._write_lock:
             self._load_file(force=True)
             self._require_writable()
             if key not in self._file:
@@ -573,7 +602,7 @@ class CredStore:
         An unreadable or already locked file is never replaced. The returned
         dictionary contains protection metadata only.
         """
-        with self._lock:
+        with self._lock, self._write_lock:
             self._load_file(force=True)
             self._require_writable()
             if not self._encrypted:
@@ -583,8 +612,8 @@ class CredStore:
             return self.storage()
 
     def decrypt(self) -> dict[str, Any]:
-        """Return the file to the owner-only plaintext format in place."""
-        with self._lock:
+        """Return the file to plaintext and apply owner-only permissions."""
+        with self._lock, self._write_lock:
             self._load_file(force=True)
             self._require_writable()
             if self._encrypted:

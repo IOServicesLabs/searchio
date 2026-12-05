@@ -734,8 +734,10 @@ Rules that searchio keeps:
 - A password never goes into a tool result, an error or a log. The MCP tool
   `site_login` and the HTTP routes `POST /login` and `GET /login/status` take
   a site name only.
-- The secrets file `logins.json` uses owner-only permissions. It is plaintext
-  by default. Enable encryption with `searchio login encrypt`.
+- The secrets file `logins.json` is plaintext by default. searchio applies
+  owner-only permissions where the OS allows. The CLI reports failed or
+  unverified permission restrictions. Enable encryption with
+  `searchio login encrypt`.
 - Environment entries are also supported: `SEARCHIO_LOGIN_EXAMPLE_COM_USER`,
   `..._PASSWORD` and `..._TOTP_SECRET`.
 
@@ -775,8 +777,9 @@ The browser sidecar does not inherit it. A lost key makes the encrypted entries
 unrecoverable. A wrong or missing key locks the store; searchio will not
 overwrite it.
 
-Use `searchio login decrypt` to return to an owner-only plaintext file. The key
-stays in the vault for later use.
+Use `searchio login decrypt` to return to plaintext. searchio applies owner-only
+permissions where the OS allows and reports a restriction failure. The key stays
+in the vault for later use.
 
 Encryption has these limits:
 

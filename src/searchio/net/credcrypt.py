@@ -13,9 +13,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import getpass
+import hashlib
 import os
 import secrets
+import tempfile
+from pathlib import Path
 from typing import Any, Mapping
+
+from .filelock import InterProcessLock
 
 KEY_ENV = "SEARCHIO_LOGIN_KEY"
 KEYRING_SERVICE = "searchio.login-store"
@@ -46,6 +52,23 @@ def _environment_key(environ: Mapping[str, str]) -> bytes | None:
     return key
 
 
+def _vault_lock_path() -> Path:
+    """One initialization lock per OS account, shared by every state directory."""
+    try:
+        identity = f"{getpass.getuser()}|{Path.home()}"
+    except Exception:  # noqa: BLE001 -- a locked-down account may have no home lookup
+        identity = str(Path.home())
+    digest = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+    return Path(tempfile.gettempdir()) / f"searchio-login-vault-{digest}.lock"
+
+
+def _decode_vault_key(encoded: str) -> bytes:
+    key = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+    if len(key) != 32:
+        raise ValueError("bad key length")
+    return key
+
+
 def _vault_key(create: bool) -> bytes:
     try:
         import keyring
@@ -54,18 +77,21 @@ def _vault_key(create: bool) -> bytes:
             "the OS credential vault needs the keyring package; install searchio with its "
             f"current dependencies or set {KEY_ENV}") from None
     try:
-        encoded = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
-        if not encoded and create:
-            encoded = new_key()
-            keyring.set_password(KEYRING_SERVICE, KEYRING_USER, encoded)
+        if create:
+            # keyring has no create-if-absent operation. Serialize the check and
+            # create across processes, then read back the winning stored key.
+            with InterProcessLock(_vault_lock_path()):
+                encoded = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
+                if not encoded:
+                    keyring.set_password(KEYRING_SERVICE, KEYRING_USER, new_key())
+                    encoded = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
+        else:
+            encoded = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
         if not encoded:
             raise VaultError(
                 "no login-store key is in the OS credential vault; use the account and machine "
                 f"that encrypted the file, or set {KEY_ENV}")
-        key = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
-        if len(key) != 32:
-            raise ValueError("bad key length")
-        return key
+        return _decode_vault_key(encoded)
     except VaultError:
         raise
     except Exception as exc:  # noqa: BLE001 -- backends have their own exception trees

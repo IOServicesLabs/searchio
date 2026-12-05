@@ -125,9 +125,11 @@ def login_add(
         c.err_console.print(f"[bold red]error:[/] the secrets file could not be written "
                             f"({type(exc).__name__})")
         raise typer.Exit(1)
+    state = store.storage()
+    protection = ("encrypted" if state.get("encrypted") else
+                  "owner-only plaintext" if state.get("protected") is True else "plaintext")
     c.console.print(f"[green]saved[/] [bold]{_esc(name)}[/] [dim]user {_esc(username)} · "
-                    f"{_esc(str(store.path))} · "
-                    + ("encrypted" if store.storage().get("encrypted") else "owner-only plaintext") + "[/]")
+                    f"{_esc(str(store.path))} · {protection}[/]")
     if store.protected is False:
         c.err_console.print("[yellow]warning:[/] the file's permissions could not be restricted; "
                             "check who can read it")
@@ -170,7 +172,11 @@ def _print_storage(store: CredStore, state: dict, json_out: bool) -> None:
         c.console.print(f"[green]encrypted[/] AES-256-GCM · [dim]{_esc(source)} · "
                         f"{_esc(str(store.path))}[/]")
     else:
-        c.console.print(f"[yellow]owner-only plaintext[/] · [dim]{_esc(str(store.path))}[/]")
+        protected = state.get("protected")
+        label = ("owner-only plaintext" if protected is True else
+                 "plaintext · PERMISSIONS NOT RESTRICTED" if protected is False else
+                 "plaintext · permissions unverified")
+        c.console.print(f"[yellow]{label}[/] · [dim]{_esc(str(store.path))}[/]")
 
 
 @login_app.command("encrypt")
@@ -194,7 +200,7 @@ def login_encrypt(json_out: bool = typer.Option(False, "--json")) -> None:
 
 @login_app.command("decrypt")
 def login_decrypt(json_out: bool = typer.Option(False, "--json")) -> None:
-    """Return logins.json to owner-only plaintext. The key stays in its vault."""
+    """Return logins.json to plaintext and apply owner-only permissions."""
     c = _cli()
     store = _store()
     try:
@@ -207,6 +213,8 @@ def login_decrypt(json_out: bool = typer.Option(False, "--json")) -> None:
                             f"({type(exc).__name__})")
         raise typer.Exit(1)
     _print_storage(store, state, json_out)
+    if state.get("protected") is False:
+        c.err_console.print("[yellow]warning:[/] the file's permissions could not be restricted")
 
 
 @login_app.command("key")
@@ -335,6 +343,8 @@ def login_status(
     st = c._run(go())
     if json_out:
         c._emit_json(jsonlib.dumps(st, default=str))
+        if st.get("credential_error"):
+            raise typer.Exit(1)
         return
     store = CredStore(s.state_dir)
     _print_storage(store, store.storage(), False)

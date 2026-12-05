@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+
+import pytest
 
 from textual.widgets import DataTable, Input
 
@@ -110,6 +113,7 @@ async def test_add_edit_and_remove_from_the_table(tmp_path):
         await wait_until(pilot, lambda: controller.store.get("example.com") is not None)
         saved = controller.store.get("example.com")
         assert saved.username == "first-user" and saved.password.reveal() == PW
+        await wait_until(pilot, lambda: not app.busy)
 
         await pilot.press("e")
         await wait_for(pilot, "#site")
@@ -123,6 +127,7 @@ async def test_add_edit_and_remove_from_the_table(tmp_path):
         changed = controller.store.get("example.com")
         assert changed.username == "changed-user"
         assert changed.password.reveal() == PW and changed.totp.reveal() == TOTP
+        await wait_until(pilot, lambda: not app.busy)
 
         await pilot.press("d")
         await wait_for(pilot, "#confirm")
@@ -201,3 +206,52 @@ async def test_locked_store_is_visible_and_cannot_be_edited(tmp_path):
         await pilot.click("#save")
         await settle(pilot)
         assert wrong.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("height", [8, 6])
+async def test_add_save_stays_visible_on_a_short_terminal(tmp_path, height):
+    controller = FakeController(tmp_path)
+    app = LoginTUI(controller)
+    async with app.run_test(size=(80, height)) as pilot:
+        await settle(pilot)
+        await pilot.press("a")
+        await wait_for(pilot, "#site")
+        app.screen.query_one("#site", Input).value = "short.test"
+        app.screen.query_one("#username", Input).value = "u"
+        app.screen.query_one("#password", Input).value = PW
+        assert await pilot.click("#save") is True
+        await wait_until(pilot, lambda: controller.store.get("short.test") is not None)
+
+
+async def test_refresh_cannot_unlock_busy_during_another_operation(tmp_path):
+    class SlowRefreshController(FakeController):
+        def __init__(self, path):
+            super().__init__(path)
+            self.snapshots = 0
+            self.refresh_started = threading.Event()
+            self.release_refresh = threading.Event()
+
+        def snapshot(self):
+            self.snapshots += 1
+            if self.snapshots > 1:
+                self.refresh_started.set()
+                self.release_refresh.wait(5)
+            return super().snapshot()
+
+    controller = SlowRefreshController(tmp_path)
+    add_entry(controller)
+    app = LoginTUI(controller)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await settle(pilot)
+        try:
+            await pilot.press("s")
+            await wait_until(pilot, controller.refresh_started.is_set)
+            assert app.busy is True
+            await pilot.press("l")
+            await settle(pilot)
+            assert ("logout", "example.com") not in controller.calls
+        finally:
+            controller.release_refresh.set()
+        await wait_until(pilot, lambda: not app.busy)
+        await pilot.press("l")
+        await wait_until(pilot, lambda: ("logout", "example.com") in controller.calls)

@@ -263,6 +263,27 @@ class TestCli:
         assert len(key) == 32 and source == "environment"
         assert CliRunner().invoke(app, ["login", "manage"]).exit_code == 2
 
+    def test_locked_status_json_is_still_a_failed_command(self, cli, monkeypatch):
+        app, _, _ = cli
+        monkeypatch.setattr(StubEngine, "login_status", lambda self, site="": {
+            **STATUS, "ok": False, "credential_error": "the store is locked"})
+        res = CliRunner().invoke(app, ["login", "status", "--json"])
+        assert res.exit_code == 1
+        assert json.loads(res.stdout)["credential_error"] == "the store is locked"
+
+    def test_decrypt_reports_failed_permission_restriction(self, cli, monkeypatch):
+        from searchio.net import credcrypt, credstore
+
+        app, _, _ = cli
+        monkeypatch.setenv(credcrypt.KEY_ENV, credcrypt.new_key())
+        assert CliRunner().invoke(app, ["login", "add", "example.com", "-u", "me", "--password-stdin"],
+                                  input=f"{PW}\n").exit_code == 0
+        assert CliRunner().invoke(app, ["login", "encrypt"]).exit_code == 0
+        monkeypatch.setattr(credstore, "restrict_file", lambda path: False)
+        res = CliRunner().invoke(app, ["login", "decrypt"])
+        assert res.exit_code == 0
+        assert "PERMISSIONS NOT RESTRICTED" in res.output and "warning" in res.output
+
 
 # -- the real ladder against a real local site ------------------------------------------
 #

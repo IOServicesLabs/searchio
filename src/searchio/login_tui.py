@@ -174,6 +174,9 @@ class LoginFormScreen(ModalScreen[dict[str, Any] | None]):
     .field-label { margin-top: 1; color: $text-muted; }
     #form-buttons { height: auto; align-horizontal: right; margin-top: 1; }
     #form-buttons Button { margin-left: 1; }
+    LoginFormScreen.short #form-box { height: 100%; max-height: 100%; padding: 0 1; border: none; }
+    LoginFormScreen.short #form-title, LoginFormScreen.short .field-label { display: none; }
+    LoginFormScreen.short #form-buttons { height: 3; margin-top: 0; }
     """
 
     def __init__(self, entry: LoginEntry | None = None) -> None:
@@ -206,6 +209,11 @@ class LoginFormScreen(ModalScreen[dict[str, Any] | None]):
             with Horizontal(id="form-buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Save", id="save", variant="primary")
+
+    def on_resize(self, event) -> None:
+        # Below sixteen rows, labels and chrome would push the action bar out
+        # of the modal. Placeholders still name every field; the inputs scroll.
+        self.set_class(event.size.height < 16, "short")
 
     def _save(self) -> None:
         values: dict[str, Any] = {
@@ -272,6 +280,7 @@ class LoginTUI(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
+        self.busy = True
         self.refresh_data()
 
     def selected(self) -> dict[str, Any] | None:
@@ -288,7 +297,14 @@ class LoginTUI(App[None]):
             source = "environment" if state.get("key_source") == "environment" else "OS vault"
             return Text(f" ENCRYPTED  AES-256-GCM · key: {source} · {state.get('path', '')}",
                         style="black on green")
-        return Text(f" PLAINTEXT  owner-only file · press x to encrypt · {state.get('path', '')}",
+        protected = state.get("protected")
+        if protected is False:
+            return Text(f" PLAINTEXT  PERMISSIONS NOT RESTRICTED · {state.get('path', '')}",
+                        style="bold white on red")
+        if protected is True:
+            return Text(f" PLAINTEXT  owner-only file · press x to encrypt · {state.get('path', '')}",
+                        style="black on yellow")
+        return Text(f" PLAINTEXT  permissions unverified · press x to encrypt · {state.get('path', '')}",
                     style="black on yellow")
 
     def _apply_snapshot(self, snapshot: dict[str, Any]) -> None:
@@ -364,7 +380,6 @@ class LoginTUI(App[None]):
         return True
 
     def _done(self, message: str, error: str = "") -> None:
-        self.busy = False
         self._opening = False
         if error:
             self.notify(error, title="Login operation failed", severity="error", timeout=10)
@@ -497,8 +512,7 @@ class LoginTUI(App[None]):
         except Exception as exc:  # noqa: BLE001
             self.call_from_thread(self._done, "", _safe_error(exc))
             return
-        self.call_from_thread(self._done, "Login store encrypted." if enabled else
-                              "Login store returned to owner-only plaintext.")
+        self.call_from_thread(self._done, "Login store encrypted." if enabled else "Login store decrypted.")
 
     @work
     async def action_encryption(self) -> None:

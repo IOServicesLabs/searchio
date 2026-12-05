@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import time
+from pathlib import Path
 
 import pytest
 
@@ -120,6 +123,70 @@ class TestEncryptedStore:
         assert PW not in rendered and TOTP not in rendered and env[KEY_ENV] not in rendered
 
 
+class TestFailureSafety:
+    def test_a_stat_error_cannot_replace_an_encrypted_store(self, tmp_path, monkeypatch):
+        store = CredStore(tmp_path, environ=env_key())
+        store.add(entry("original.test"))
+        store.encrypt()
+        before = store.path.read_bytes()
+        original_stat = Path.stat
+        failed = False
+
+        def flaky_stat(path, *args, **kwargs):
+            nonlocal failed
+            if path == store.path and not failed:
+                failed = True
+                raise OSError("injected transient stat failure")
+            return original_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", flaky_stat)
+        with pytest.raises(CredentialError, match="inspected"):
+            store.add(entry("new.test"))
+        assert failed and store.path.read_bytes() == before
+
+    def test_malformed_entries_are_not_deleted_by_a_rewrite(self, tmp_path):
+        store = CredStore(tmp_path, environ=env_key())
+        store.path.write_text(json.dumps({"version": 1, "sites": {
+            "good.test": {"username": "u", "password": PW},
+            "broken.test": {"username": "u", "password": ""},
+        }}))
+        before = store.path.read_bytes()
+        assert store.sites() == ["good.test"] and "malformed entry" in store.last_error
+        operations = (store.encrypt, store.decrypt, lambda: store.add(entry("new.test")),
+                      lambda: store.remove("good.test"))
+        for operation in operations:
+            with pytest.raises(CredentialError, match="malformed entry"):
+                operation()
+            assert store.path.read_bytes() == before
+
+    def test_duplicate_normalized_sites_are_not_deleted_by_a_rewrite(self, tmp_path):
+        store = CredStore(tmp_path, environ=env_key())
+        store.path.write_text(json.dumps({"version": 1, "sites": {
+            "www.example.com": {"username": "first", "password": PW},
+            "example.com": {"username": "second", "password": PW + "-other"},
+        }}))
+        before = store.path.read_bytes()
+        assert store.sites() == ["example.com"] and "duplicate entries" in store.last_error
+        with pytest.raises(CredentialError, match="duplicate entries"):
+            store.encrypt()
+        assert store.path.read_bytes() == before
+
+    def test_a_second_instance_waits_for_the_write_lock(self, tmp_path):
+        first = CredStore(tmp_path, environ=env_key())
+        second = CredStore(tmp_path, environ=first._env())
+        first.add(entry("original.test"))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            with first._write_lock:
+                pending = pool.submit(second.add, entry("new.test"))
+                time.sleep(0.15)
+                assert not pending.done()
+            pending.result(timeout=10)
+        first.refresh()
+        second.refresh()
+        assert first.sites() == ["new.test", "original.test"]
+        assert second.sites() == ["new.test", "original.test"]
+
+
 class TestKeys:
     @pytest.mark.parametrize("bad", ["short", "!!!!", "YWJjZA"])
     def test_bad_environment_key_is_a_safe_error(self, bad):
@@ -152,6 +219,30 @@ class TestKeys:
         assert saved["key"]
         assert CredStore(tmp_path, environ={}).get("example.com").password.reveal() == PW
         assert len(saved) == 1
+
+    def test_vault_initialization_is_serialized_across_callers(self, tmp_path, monkeypatch):
+        saved = {}
+        writes = []
+
+        class FakeKeyring:
+            @staticmethod
+            def get_password(service, user):
+                value = saved.get("key")
+                if value is None:
+                    time.sleep(0.1)  # the old check/create race had a wide window here
+                return value
+
+            @staticmethod
+            def set_password(service, user, value):
+                writes.append(value)
+                saved["key"] = value
+
+        monkeypatch.setitem(__import__("sys").modules, "keyring", FakeKeyring)
+        monkeypatch.setattr(credcrypt, "_vault_lock_path", lambda: tmp_path / "vault-init.lock")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            keys = list(pool.map(lambda _: credcrypt.encryption_key({}, create=True)[0], range(2)))
+        assert keys[0] == keys[1] and len(keys[0]) == 32
+        assert len(writes) == 1
 
     def test_vault_failure_leaves_plaintext_untouched(self, tmp_path, monkeypatch):
         def refuse(create):
