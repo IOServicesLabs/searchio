@@ -46,10 +46,12 @@ def _from_json(text: str):
 class QueryCacheStore:
     def __init__(self, path: Path) -> None:
         self._db = None
+        self._puts = 0
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             db = connect_locked(str(path))
             db.execute("CREATE TABLE IF NOT EXISTS q (key TEXT PRIMARY KEY, expires REAL, body TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_q_expires ON q(expires)")
             db.commit()
             self._db = db
         except Exception:  # noqa: BLE001 -- a lost store is a cold cache, never an error
@@ -78,13 +80,15 @@ class QueryCacheStore:
             return
         expires_mono, res = entry
         try:
-            self._db.execute("INSERT OR REPLACE INTO q VALUES (?, ?, ?)",
-                             (self._key(key), time.time() + (expires_mono - time.monotonic()),
-                              _to_json(res)))
-            self._db.execute(
-                "DELETE FROM q WHERE key IN (SELECT key FROM q ORDER BY expires DESC "
-                f"LIMIT -1 OFFSET {MAX_ROWS})")
-            self._db.commit()
+            with self._db.transaction():
+                self._db.execute("INSERT OR REPLACE INTO q VALUES (?, ?, ?)",
+                                 (self._key(key), time.time() + (expires_mono - time.monotonic()),
+                                  _to_json(res)))
+                self._puts += 1
+                if self._puts % 64 == 0:
+                    self._db.execute(
+                        "DELETE FROM q WHERE key IN (SELECT key FROM q ORDER BY expires DESC "
+                        f"LIMIT -1 OFFSET {MAX_ROWS})")
         except Exception:  # noqa: BLE001
             pass
 

@@ -12,6 +12,7 @@ touch a cursor another thread could disturb.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from typing import Any
@@ -37,6 +38,20 @@ class LockedConnection:
     def __init__(self, db: sqlite3.Connection) -> None:
         self._db = db
         self._lock = threading.RLock()
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """Hold the connection lock across a multi-statement commit/rollback."""
+        with self._lock:
+            try:
+                yield self
+                self._db.commit()
+            except BaseException:
+                try:
+                    self._db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
 
     def execute(self, sql: str, params: Any = ()) -> _Rows:
         with self._lock:
@@ -66,4 +81,11 @@ class LockedConnection:
 
 
 def connect_locked(path: str) -> LockedConnection:
-    return LockedConnection(sqlite3.connect(path, check_same_thread=False))
+    db = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
+    try:
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.Error:
+        pass
+    return LockedConnection(db)

@@ -29,6 +29,8 @@ import asyncio
 import json
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -66,6 +68,10 @@ async def _port_open(base: str) -> bool:
     except (OSError, asyncio.TimeoutError):
         return False
     w.close()
+    try:
+        await asyncio.wait_for(w.wait_closed(), 0.25)
+    except Exception:  # noqa: BLE001
+        pass
     return True
 
 # Verbs searchio uses. The sidecar exposes ~60; these are the ones that earn
@@ -199,18 +205,231 @@ def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return out
 
 
+def _win32_job_api():
+    """Cached kernel32 + ctypes structs so job.assign(proc) is a single C call
+    (~10 us) with zero import/struct overhead racing child process startup."""
+    global _WIN32_JOB_API
+    if _WIN32_JOB_API is not None:
+        return _WIN32_JOB_API
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateJobObject.restype = wintypes.BOOL
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    class _PE32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+
+    class _IO(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _Basic),
+            ("IoInfo", _IO),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _WIN32_JOB_API = (ctypes, k32, _Extended, _PE32W)
+    return _WIN32_JOB_API
+
+
+_WIN32_JOB_API: Any = None
+
+
+def _win32_kill_tree_fast(root_pid: int) -> bool:
+    """Walk the full descendant tree via CreateToolhelp32Snapshot (~2 ms) and
+    terminate leaves-first via TerminateProcess. Catches grandchildren even
+    when venvlauncher.exe or MSIX breaks them out of a parent Job Object."""
+    if sys.platform != "win32" or root_pid <= 0:
+        return False
+    try:
+        ctypes, k32, _Extended, _PE32W = _win32_job_api()
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return False
+        children: dict[int, list[int]] = {}
+        try:
+            pe = _PE32W()
+            pe.dwSize = ctypes.sizeof(_PE32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                children.setdefault(int(pe.th32ParentProcessID), []).append(int(pe.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+        order: list[int] = []
+        seen = {root_pid}
+        stack = [root_pid]
+        while stack:
+            cur = stack.pop()
+            order.append(cur)
+            for kid in children.get(cur, ()):
+                if kid not in seen:
+                    seen.add(kid)
+                    stack.append(kid)
+        # Terminate deepest descendants first so children cannot be re-parented
+        # before we reach them.
+        for pid in reversed(order):
+            h = k32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+            if h:
+                try:
+                    k32.TerminateProcess(h, 1)
+                finally:
+                    k32.CloseHandle(h)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class _WinJob:
+    """Win32 Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+
+    Kills an entire process tree (python -> node -> chromium renderers)
+    atomically in <5 ms without shelling out to PowerShell/taskkill/netstat,
+    and guarantees the OS kernel reaps the whole tree if the parent dies.
+    """
+
+    def __init__(self, handle: int) -> None:
+        self._handle: int | None = handle
+
+    @classmethod
+    def create(cls) -> "_WinJob | None":
+        """Pre-create the Job Object BEFORE Popen so assign() is one C call."""
+        if sys.platform != "win32":
+            return None
+        try:
+            ctypes, k32, _Extended, _PE32W = _win32_job_api()
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = _Extended()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return None
+            return cls(int(job))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def assign(self, proc: subprocess.Popen) -> bool:
+        if not self._handle or sys.platform != "win32":
+            return False
+        proc_handle = getattr(proc, "_handle", None)
+        if not isinstance(proc_handle, int) or proc_handle <= 0:
+            self.close()
+            return False
+        try:
+            _ctypes, k32, _Extended, _PE32W = _win32_job_api()
+            if not k32.AssignProcessToJobObject(self._handle, proc_handle):
+                self.close()
+                return False
+            return True
+        except Exception:  # noqa: BLE001
+            self.close()
+            return False
+
+    @classmethod
+    def attach(cls, proc: subprocess.Popen) -> "_WinJob | None":
+        job = cls.create()
+        if job is not None and job.assign(proc):
+            return job
+        return None
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, None
+        if not handle or sys.platform != "win32":
+            return
+        try:
+            _ctypes, k32, _Extended, _PE32W = _win32_job_api()
+            k32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def terminate_and_close(self, root_pid: int = 0) -> bool:
+        handle, self._handle = self._handle, None
+        if not handle or sys.platform != "win32":
+            return False
+        if root_pid > 0:
+            _win32_kill_tree_fast(root_pid)
+        try:
+            _ctypes, k32, _Extended, _PE32W = _win32_job_api()
+            ok = bool(k32.TerminateJobObject(handle, 1))
+            k32.CloseHandle(handle)
+            return ok
+        except Exception:  # noqa: BLE001
+            return False
+
+
+def _alloc_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 def _kill_tree(proc: subprocess.Popen) -> None:
     """Kill a spawned sidecar and EVERY process it started.
 
-    ``Popen.terminate`` reaches only the direct child, and on Windows the
-    patchright sidecar is a tree -- python.exe -> node cli.js -> chrome.exe
-    xN -- so terminating the wrapper leaked the browser (zombie headed
-    Chromiums accumulating tabs across runs; the next run then ATTACHES to
-    the zombie on the shared challenge port and never owns it, so the tabs
-    grew without bound). ``taskkill /T`` walks the tree on Windows; POSIX
-    keeps terminate-then-kill on the direct child (a tree kill there needs
-    a process group the spawn does not create; the sessions this project
-    runs are Windows, so the leak fix targets taskkill).
+    On Windows, falls back to ``taskkill /T /F`` when a Job Object was not
+    attached (e.g. unit-test mocks). On POSIX, targets the process group
+    created by ``start_new_session=True`` so Node/Chromium grandchildren are
+    reaped rather than orphaned holding profile locks.
     """
     if sys.platform == "win32":
         subprocess.run(
@@ -224,11 +443,31 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         except subprocess.TimeoutExpired:
             pass
         return
-    proc.terminate()
+    killpg = getattr(os, "killpg", None)
+    pid = getattr(proc, "pid", None)
+    used_pg = False
+    if killpg is not None and isinstance(pid, int) and pid > 0:
+        try:
+            killpg(pid, signal.SIGTERM)
+            used_pg = True
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.terminate()
+    else:
+        proc.terminate()
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if used_pg and killpg is not None and isinstance(pid, int):
+            try:
+                killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _tree_pids(root_pid: int) -> set[int]:
@@ -325,6 +564,7 @@ class SidecarClient:
         python: str = "",
         proxy: str = "",
         autostart: bool = True,
+        adopt_existing: bool = True,
         boot_timeout_s: float = 120.0,
         request_timeout_s: float = 90.0,
         env: dict[str, str] | None = None,
@@ -343,11 +583,14 @@ class SidecarClient:
         self.env = dict(env or {})
         self._resolved_python = ""
         self.autostart = autostart
+        self.adopt_existing = adopt_existing
         self.boot_timeout_s = boot_timeout_s
         self.request_timeout_s = request_timeout_s
 
         self._proc: subprocess.Popen | None = None
+        self._job: _WinJob | None = None
         self._client: httpx.AsyncClient | None = None
+        self._probe_client: httpx.AsyncClient | None = None
         self._id = 0
         self._ua = ""
         self._start_lock = asyncio.Lock()
@@ -404,17 +647,32 @@ class SidecarClient:
 
             candidate = f"http://127.0.0.1:{self.port}"
             if await self._healthy(candidate):
-                # Something already serves our port. Adopting it sight-unseen
-                # is how a patchright-configured client once ended up driving
-                # a leftover se-serve: every patchright-only verb then failed
-                # deep in provider-land with a bare "Unknown method" (caught
-                # by bench/span.py web.expensive_search). Nobody explicitly
-                # chose this endpoint, so verify identity strictly and refuse
-                # loudly on a mismatch.
-                if await self._identity_ok(candidate, strict=True):
-                    self.url = candidate
-                    return self.url
-                raise SidecarUnavailable(self._unavailable_reason)
+                if not self.adopt_existing:
+                    # Ephemeral per-session sidecar: NEVER adopt a stranger on
+                    # a collided port (would silently run inside another
+                    # session's profile/proxy). Re-roll to an unused port.
+                    for _ in range(3):
+                        self.port = _alloc_local_port()
+                        candidate = f"http://127.0.0.1:{self.port}"
+                        if not await self._healthy(candidate):
+                            break
+                    else:
+                        self._unavailable_reason = (
+                            f"port {self.port} already in use and adopt_existing is disabled"
+                        )
+                        raise SidecarUnavailable(self._unavailable_reason)
+                else:
+                    # Something already serves our port. Adopting it sight-unseen
+                    # is how a patchright-configured client once ended up driving
+                    # a leftover se-serve: every patchright-only verb then failed
+                    # deep in provider-land with a bare "Unknown method" (caught
+                    # by bench/span.py web.expensive_search). Nobody explicitly
+                    # chose this endpoint, so verify identity strictly and refuse
+                    # loudly on a mismatch.
+                    if await self._identity_ok(candidate, strict=True):
+                        self.url = candidate
+                        return self.url
+                    raise SidecarUnavailable(self._unavailable_reason)
 
             if self.binary is not None:
                 if not self.binary.is_file():
@@ -429,6 +687,7 @@ class SidecarClient:
                 if await self._identity_ok(candidate, strict=True):
                     self.url = candidate
                     return self.url
+                await self._reap_owned()
                 raise SidecarUnavailable(self._unavailable_reason)
 
             script = self.script or default_script_path()
@@ -444,6 +703,7 @@ class SidecarClient:
             if await self._identity_ok(candidate, strict=True):
                 self.url = candidate
                 return self.url
+            await self._reap_owned()
             raise SidecarUnavailable(self._unavailable_reason)
 
     def _interpreter(self) -> str:
@@ -505,30 +765,40 @@ class SidecarClient:
         exe = await asyncio.to_thread(self._interpreter)
         # Keep stderr. A dead sidecar reported only as "exit code 2" is
         # undiagnosable, and the reason is almost always one line of traceback.
-        self._proc = subprocess.Popen(
-            [exe, str(script)],
-            cwd=str(script.parent),
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-        )
+        popen_kw: dict[str, Any] = {
+            "cwd": str(script.parent),
+            "env": env,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform != "win32":
+            popen_kw["start_new_session"] = True
+        job = _WinJob.create()
+        self._proc = subprocess.Popen([exe, str(script)], **popen_kw)
+        self._job = job if (job is not None and job.assign(self._proc)) else None
         self._stderr_tail = _StderrTail(self._proc)
 
         deadline = time.monotonic() + self.boot_timeout_s
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                tail = self._stderr_tail.tail()
-                self._unavailable_reason = (
-                    f"sidecar exited during boot (code {self._proc.returncode}, "
-                    f"interpreter {exe})" + (f": {tail}" if tail else "")
-                )
-                raise SidecarUnavailable(self._unavailable_reason)
-            if await self._healthy(expect_url):
-                return
-            await asyncio.sleep(1.0)
-        self._unavailable_reason = f"sidecar did not become healthy within {self.boot_timeout_s}s"
-        raise SidecarUnavailable(self._unavailable_reason)
+        nap = 0.05
+        try:
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    tail = self._stderr_tail.tail()
+                    self._unavailable_reason = (
+                        f"sidecar exited during boot (code {self._proc.returncode}, "
+                        f"interpreter {exe})" + (f": {tail}" if tail else "")
+                    )
+                    raise SidecarUnavailable(self._unavailable_reason)
+                if await self._healthy(expect_url):
+                    return
+                await asyncio.sleep(nap)
+                nap = min(nap * 2, 0.5)
+            self._unavailable_reason = f"sidecar did not become healthy within {self.boot_timeout_s}s"
+            raise SidecarUnavailable(self._unavailable_reason)
+        except BaseException:
+            await self._reap_owned()
+            raise
 
     async def _spawn_engine(self, binary: Path, expect_url: str) -> None:
         """Launch the Rust se-serve binary on our port and wait for health.
@@ -557,47 +827,59 @@ class SidecarClient:
             else:
                 env.pop(k, None)
 
-        self._proc = subprocess.Popen(
-            [str(binary), str(self.port)],
-            cwd=str(binary.parent),
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-        )
+        popen_kw: dict[str, Any] = {
+            "cwd": str(binary.parent),
+            "env": env,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform != "win32":
+            popen_kw["start_new_session"] = True
+        job = _WinJob.create()
+        self._proc = subprocess.Popen([str(binary), str(self.port)], **popen_kw)
+        self._job = job if (job is not None and job.assign(self._proc)) else None
         self._stderr_tail = _StderrTail(self._proc)
 
         deadline = time.monotonic() + self.boot_timeout_s
         nap = 0.01 if _FAST_BOOT[0] else 0.5
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                tail = self._stderr_tail.tail()
-                self._unavailable_reason = (
-                    f"engine exited during boot (code {self._proc.returncode})"
-                    + (f": {tail}" if tail else "")
-                )
-                raise SidecarUnavailable(self._unavailable_reason)
-            if _FAST_BOOT[0]:
-                # The port check is a 0.25 s-bounded connect; the health GET
-                # only goes out once something is listening.
-                if await _port_open(expect_url) and await self._healthy(expect_url):
+        try:
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    tail = self._stderr_tail.tail()
+                    self._unavailable_reason = (
+                        f"engine exited during boot (code {self._proc.returncode})"
+                        + (f": {tail}" if tail else "")
+                    )
+                    raise SidecarUnavailable(self._unavailable_reason)
+                if _FAST_BOOT[0]:
+                    # The port check is a 0.25 s-bounded connect; the health GET
+                    # only goes out once something is listening.
+                    if await _port_open(expect_url) and await self._healthy(expect_url):
+                        return
+                    await asyncio.sleep(nap)
+                    nap = min(nap * 2, 0.16)
+                    continue
+                if await self._healthy(expect_url):
                     return
                 await asyncio.sleep(nap)
-                nap = min(nap * 2, 0.16)
-                continue
-            if await self._healthy(expect_url):
-                return
-            await asyncio.sleep(nap)
-        self._unavailable_reason = f"engine did not become healthy within {self.boot_timeout_s}s"
-        raise SidecarUnavailable(self._unavailable_reason)
+            self._unavailable_reason = f"engine did not become healthy within {self.boot_timeout_s}s"
+            raise SidecarUnavailable(self._unavailable_reason)
+        except BaseException:
+            await self._reap_owned()
+            raise
+
+    def _get_probe_client(self) -> httpx.AsyncClient:
+        if self._probe_client is None:
+            self._probe_client = httpx.AsyncClient(timeout=5.0)
+        return self._probe_client
 
     async def _healthy(self, base: str) -> bool:
         if _FAST_PROBE[0] and not await _port_open(base):
             return False
         try:
-            async with httpx.AsyncClient(timeout=5.0) as c:
-                r = await c.get(f"{base}/healthz")
-                return r.status_code == 200 and r.json().get("ok") is True
+            r = await self._get_probe_client().get(f"{base}/healthz")
+            return r.status_code == 200 and r.json().get("ok") is True
         except Exception:
             return False
 
@@ -620,14 +902,13 @@ class SidecarClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         try:
-            async with httpx.AsyncClient(timeout=5.0) as c:
-                r = await c.post(
-                    f"{base}/rpc",
-                    content=json.dumps(
-                        {"jsonrpc": "2.0", "id": 0, "method": VERB_HEALTH, "params": {}}
-                    ),
-                    headers=headers,
-                )
+            r = await self._get_probe_client().post(
+                f"{base}/rpc",
+                content=json.dumps(
+                    {"jsonrpc": "2.0", "id": 0, "method": VERB_HEALTH, "params": {}}
+                ),
+                headers=headers,
+            )
             result = r.json().get("result") or {}
             eng = result.get("engine") or ""
             if eng == "searchio-engine":
@@ -691,32 +972,43 @@ class SidecarClient:
         )
         return False
 
+    @staticmethod
+    def _reap_sync(proc: subprocess.Popen, job: _WinJob | None, port: int) -> None:
+        if job is not None and job.terminate_and_close(getattr(proc, "pid", 0)):
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        # Fallback when no Win32 Job Object was attached (POSIX or mocked procs):
+        # snapshot OUR tree before the kill (bug 102) so the port belt never
+        # touches a stranger that reused the port.
+        ours = _tree_pids(proc.pid) if proc.poll() is None else {proc.pid}
+        if proc.poll() is None:
+            _kill_tree(proc)
+        _kill_listener_on_port(port, ours)
+
+    async def _reap_owned(self) -> None:
+        proc, self._proc = self._proc, None
+        job, self._job = self._job, None
+        if proc is None:
+            if job is not None:
+                job.terminate_and_close()
+            return
+        await asyncio.to_thread(self._reap_sync, proc, job, self.port)
+
     async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        http, self._client = self._client, None
+        probe, self._probe_client = self._probe_client, None
+        for c in (http, probe):
+            if c is not None:
+                try:
+                    await c.aclose()
+                except Exception:  # noqa: BLE001 -- reaping the process is what matters
+                    pass
         # Only kill a sidecar we started ourselves. One we attached to belongs
         # to someone else and may be serving other callers.
-        if self._proc is not None:
-            # Snapshot OUR tree before the kill (bug 102): the belt below may
-            # only reap PIDs that were ours, never a stranger that reused
-            # the port after we died.
-            ours = _tree_pids(self._proc.pid) if self._proc.poll() is None else {self._proc.pid}
-            if self._proc.poll() is None:
-                _kill_tree(self._proc)
-            # Verify the reap by PORT, not just by trusting the tree walk. A
-            # span run occasionally left a challenge sidecar alive after a
-            # clean close() (iteration 32: PID 39388/59800 held the last
-            # tool-check page) even though the same spawn reaps cleanly in
-            # isolation -- an intermittent taskkill/tree-walk miss (a chromium
-            # renderer racing the walk, a grandchild re-parented at the wrong
-            # instant). The root cause stayed unconfirmed, so this is a belt:
-            # if our own port still answers after the tree kill, kill whatever
-            # holds it. Gated on self._proc (a sidecar WE spawned) so a truly
-            # adopted foreign sidecar is never touched -- free_port uniqueness
-            # keeps every ephemeral bench sidecar on this spawned side.
-            _kill_listener_on_port(self.port, ours)
-            self._proc = None
+        await self._reap_owned()
 
     # ── RPC ──────────────────────────────────────────────────────────────────
 

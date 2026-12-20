@@ -71,6 +71,8 @@ class DomainStore:
         self.enabled = enabled
         self._db: sqlite3.Connection | None = None
         self._mem: dict[str, DomainProfile] = {}
+        self._dirty: dict[str, DomainProfile] = {}
+        self._dirty_ops: int = 0
         #: render_first memo: host -> wall-clock expiry (0.0 = known absent),
         #: read through from sqlite once per host and re-read every minute so
         #: a second process's lesson (or its unlearn) is picked up.
@@ -124,44 +126,76 @@ class DomainStore:
                     last_seen=_as_float(row[4], 0.0),
                     rps=_as_float(row[5], 0.0),
                 )
+        if len(self._mem) >= 4096 and domain not in self._mem:
+            self._mem.pop(next(iter(self._mem)))
         self._mem[domain] = prof
         return prof
 
+    def _flush_dirty(self) -> None:
+        if not self._dirty or not self._db:
+            self._dirty.clear()
+            self._dirty_ops = 0
+            return
+        batch = list(self._dirty.values())
+        self._dirty.clear()
+        self._dirty_ops = 0
+        try:
+            with self._db.transaction():
+                for prof in batch:
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO domains "
+                        "(domain, min_tier, successes, blocks, vendor, last_seen, rps) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (prof.domain, prof.min_tier, prof.successes, prof.blocks,
+                         prof.last_block_vendor, prof.last_seen, prof.rps),
+                    )
+        except sqlite3.Error as exc:
+            self._fail(exc, "batched profile write dropped")
+
     def save(self, prof: DomainProfile) -> None:
         prof.last_seen = time.time()
+        if len(self._mem) >= 4096 and prof.domain not in self._mem:
+            self._mem.pop(next(iter(self._mem)))
         self._mem[prof.domain] = prof
+        self._dirty.pop(prof.domain, None)
         if not self._db:
             return
         try:
-            self._db.execute(
-                "INSERT OR REPLACE INTO domains "
-                "(domain, min_tier, successes, blocks, vendor, last_seen, rps) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (
-                    prof.domain,
-                    prof.min_tier,
-                    prof.successes,
-                    prof.blocks,
-                    prof.last_block_vendor,
-                    prof.last_seen,
-                    prof.rps,
-                ),
-            )
-            self._db.commit()
+            with self._db.transaction():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO domains "
+                    "(domain, min_tier, successes, blocks, vendor, last_seen, rps) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (
+                        prof.domain,
+                        prof.min_tier,
+                        prof.successes,
+                        prof.blocks,
+                        prof.last_block_vendor,
+                        prof.last_seen,
+                        prof.rps,
+                    ),
+                )
         except sqlite3.Error as exc:
             self._fail(exc, "profile write dropped")
-            try:
-                self._db.rollback()
-            except sqlite3.Error:
-                pass
 
     def record_success(self, domain: str, tier: int) -> None:
         p = self.get(domain)
+        prev_tier = p.min_tier
         p.successes += 1
         # A cheaper tier just worked, so the pin was too pessimistic.
         if tier < p.min_tier:
             p.min_tier = tier
-        self.save(p)
+        # Persist immediately on first sighting or min_tier change; batch
+        # repeat non-structural counter bumps to avoid per-fetch SQLite fsyncs.
+        if p.successes == 1 or p.min_tier != prev_tier:
+            self.save(p)
+        else:
+            p.last_seen = time.time()
+            self._dirty[domain] = p
+            self._dirty_ops += 1
+            if self._dirty_ops >= 16:
+                self._flush_dirty()
 
     def record_block(self, domain: str, tier: int, vendor: str = "") -> None:
         p = self.get(domain)
@@ -262,6 +296,7 @@ class DomainStore:
         return random.randrange(PROBE_ODDS) == 0
 
     def all(self) -> list[DomainProfile]:
+        self._flush_dirty()
         if not self._db:
             return list(self._mem.values())
         try:
@@ -286,6 +321,7 @@ class DomainStore:
         ]
 
     def close(self) -> None:
+        self._flush_dirty()
         if self._db:
             self._db.close()
             self._db = None

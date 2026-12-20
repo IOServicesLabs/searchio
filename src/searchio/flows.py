@@ -534,10 +534,11 @@ def headed_sidecar(settings: Any, profile_dir: Path | str, *, debug_port: int = 
     return SidecarClient(
         script=str(getattr(s, "sidecar_script", "") or ""),
         port=_free_port(),
-        token=str(getattr(s, "sidecar_token", "") or ""),
+        token=str(getattr(s, "sidecar_token", "") or "") or secrets.token_urlsafe(24),
         python=str(getattr(s, "sidecar_python", "") or ""),
         proxy=str(getattr(s, "browser_proxy", "") or "") or str(getattr(s, "proxy", "") or ""),
         autostart=True,
+        adopt_existing=False,
         boot_timeout_s=float(getattr(s, "sidecar_boot_timeout_s", 120.0) or 120.0),
         request_timeout_s=float(getattr(s, "tier2_timeout_s", 90.0) or 90.0),
         env=env,
@@ -881,6 +882,11 @@ class FlowStore:
         flow["name"] = n  # the file name is the name
         return flow, ""
 
+    def _ipc_lock(self):
+        from .net.filelock import InterProcessLock
+
+        return InterProcessLock(self.root / ".flows.lock", timeout_s=10.0)
+
     def save(self, flow: dict, *, overwrite: bool = True) -> str:
         """Write a checked flow. Returns '' or why it was not written."""
         clean, problems = normalize(flow)
@@ -889,12 +895,20 @@ class FlowStore:
         path = self.path(clean["name"])
         try:
             self.root.mkdir(parents=True, exist_ok=True)
-            if not overwrite and path.exists():
-                return f"a flow named {clean['name']!r} exists already"
-            tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
-            tmp.write_text(json.dumps(clean, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
-        except OSError as exc:
+            with self._ipc_lock():
+                if not overwrite and path.exists():
+                    return f"a flow named {clean['name']!r} exists already"
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
+                tmp.write_text(json.dumps(clean, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+        except (OSError, TimeoutError) as exc:
             return f"the flow could not be written: {type(exc).__name__}: {_cut(exc, 200)}"
         return ""
 
@@ -910,23 +924,36 @@ class FlowStore:
 
     def rename(self, old: Any, new: Any) -> str:
         """Returns '' or why the flow was not renamed."""
-        flow, err = self.load(old)
-        if flow is None:
-            return err
-        n = self.clean_name(new)
-        if not n:
-            return f"{_cut(new, 60)!r} is not a flow name (a-z, 0-9, dot, dash, underscore)"
-        if n == flow["name"]:
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._ipc_lock():
+            flow, err = self.load(old)
+            if flow is None:
+                return err
+            n = self.clean_name(new)
+            if not n:
+                return f"{_cut(new, 60)!r} is not a flow name (a-z, 0-9, dot, dash, underscore)"
+            if n == flow["name"]:
+                return ""
+            if self.path(n).exists():
+                return f"a flow named {n!r} exists already"
+            was = flow["name"]
+            flow["name"] = n
+            path = self.path(n)
+            try:
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp")
+                tmp.write_text(json.dumps(flow, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+            except OSError as exc:
+                return f"the flow could not be written: {type(exc).__name__}: {_cut(exc, 200)}"
+            self.delete(was)
             return ""
-        if self.path(n).exists():
-            return f"a flow named {n!r} exists already"
-        was = flow["name"]
-        flow["name"] = n
-        err = self.save(flow, overwrite=False)
-        if err:
-            return err
-        self.delete(was)
-        return ""
 
 
 # -- what an agent sees ---------------------------------------------------------
@@ -1034,6 +1061,7 @@ class FlowManager:
         self._sleep = sleep
         self._rng = rng
         self._visible: Any = None
+        self._visible_lock: asyncio.Lock | None = None
 
     def __repr__(self) -> str:
         return f"FlowManager({str(self.store.root)!r})"
@@ -1304,25 +1332,29 @@ class FlowManager:
         if self._headed is None:
             return None, {"reason": "browser_unavailable",
                           "error": "this engine has no visible browser to offer"}
-        if self._visible is None:
-            self._visible = self._headed()
-        client = self._visible
-        try:
-            kind = await client.backend_kind()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            kind = ""
-            log.debug("flows: visible browser failed: %s", type(exc).__name__)
-        if kind != "patchright":
-            reason = _cut(getattr(client, "_unavailable_reason", ""), 300)
-            self._visible = None
+        if self._visible_lock is None:
+            self._visible_lock = asyncio.Lock()
+        async with self._visible_lock:
+            if self._visible is None:
+                self._visible = self._headed()
+            client = self._visible
             try:
-                await client.close()
-            except Exception:  # noqa: BLE001
-                pass
-            return None, {"reason": "browser_unavailable",
-                          "error": "the visible browser did not start" + (f": {reason}" if reason else "")}
+                kind = await client.backend_kind()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                kind = ""
+                log.debug("flows: visible browser failed: %s", type(exc).__name__)
+            if kind != "patchright":
+                reason = _cut(getattr(client, "_unavailable_reason", ""), 300)
+                if self._visible is client:
+                    self._visible = None
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return None, {"reason": "browser_unavailable",
+                              "error": "the visible browser did not start" + (f": {reason}" if reason else "")}
         await fm._make_room()
         now = fm._clock()
         rec = _forms._Tab(id="form-" + secrets.token_hex(5), client=client, last_used=now, touched=now)
@@ -1427,7 +1459,11 @@ class FlowManager:
         from .net.blocks import classify
 
         try:
-            verdict = classify(200, {}, html[:2_000_000])
+            sample = html[:2_000_000]
+            if len(sample) >= 131072:
+                verdict = await asyncio.to_thread(classify, 200, {}, sample)
+            else:
+                verdict = classify(200, {}, sample)
         except Exception:  # noqa: BLE001 -- a classifier that fails names no wall
             return "", html
         if verdict.blocked:

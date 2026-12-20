@@ -32,8 +32,10 @@ import re
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
+from functools import lru_cache
 from .extract import parse_price
 
+_SCRIPT_OPEN = re.compile(r"<script\b", re.I)
 _SCRIPT = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
 _ATTR = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 #: ``window.__STATE__ = `` / ``self.__next_f = `` / ``window["x"] = ``.
@@ -46,6 +48,7 @@ _MAX_BLOBS = 40
 _MAX_SCRIPT = 8_000_000
 
 
+@lru_cache(maxsize=4096)
 def _norm(k: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(k).lower())
 
@@ -58,7 +61,7 @@ def blobs(html: str) -> list[tuple[str, Any]]:
     name its evidence. A script that does not parse is skipped.
     """
     out: list[tuple[str, Any]] = []
-    if not html or "<script" not in html.lower():
+    if not html or not _SCRIPT_OPEN.search(html):
         return out
     for m in _SCRIPT.finditer(html):
         if len(out) >= _MAX_BLOBS:
@@ -279,6 +282,8 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
                     and isinstance(v, str) and 5 <= len(v) <= 200 and len(path) <= 3), "")
     if not row.get("title") and address:
         row["title"], address = address, ""
+    if not row.get("title"):
+        return None
 
     # price: the shallowest price-like leaf that is the asking price.
     cands = []
@@ -397,8 +402,7 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
             continue
         if k in _TEXT_FACTS and isinstance(v, str) and 2 <= len(v.strip()) <= 90 \
                 and not v.startswith(("http", "/", "#")) and not _ENUM.fullmatch(v.strip()) \
-                and not any(re.search(r"logging|price|explanation|button|action|disclaimer|payment|a11y"
-                                      r"|accessib|color|style|seo|wishlist|tooltip|legal", p) for p in path):
+                and not any(_FACT_PATH_BAD.search(p) for p in path):
             facts.append(" ".join(v.split()))
     title_l = row["title"].lower()
     facts = [f for f in dict.fromkeys(facts) if f.lower() not in title_l and f != row.get("price_text")]
@@ -409,9 +413,18 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
     return row
 
 
+_FACT_PATH_BAD = re.compile(
+    r"logging|price|explanation|button|action|disclaimer|payment|a11y"
+    r"|accessib|color|style|seo|wishlist|tooltip|legal"
+)
+
 # ── record arrays ───────────────────────────────────────────────────────────
 
 _MAX_NODES = 250_000
+_CHILD_ARRAY_SKIP = frozenset((
+    "photos", "images", "pictures", "media", "amenities", "reviews", "badges",
+    "tags", "highlights", "breadcrumbs", "facets", "filters", "links",
+))
 
 
 def _arrays(root: Any) -> Iterator[list]:
@@ -422,7 +435,11 @@ def _arrays(root: Any) -> Iterator[list]:
         node = stack.pop()
         seen += 1
         if isinstance(node, dict):
-            stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+            for k, v in node.items():
+                if isinstance(v, list) and _norm(str(k)) in _CHILD_ARRAY_SKIP:
+                    continue
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
         elif isinstance(node, list):
             dicts = [v for v in node if isinstance(v, dict)]
             if len(dicts) >= 2 and len(dicts) * 5 >= len(node) * 4 \
@@ -482,18 +499,27 @@ def listing_rows(html: str, page: str = "", *, limit: int = 200,
                 if isinstance(node, dict):
                     ld_nodes.extend(n for n in (node.get("@graph") or [node]) if isinstance(n, dict))
         for arr in _arrays(root):
-            rows, keys = [], set()
-            for rec in arr[:max(limit * 2, 100)]:
+            cap = min(len(arr), max(limit * 2, 100))
+            needed = max(2, (cap + 1) // 2)
+            max_misses = cap - needed
+            rows, keys, misses = [], set(), 0
+            for rec in arr[:cap]:
                 row = row_from_record(rec, page, loose=loose)
                 if row is None:
+                    misses += 1
+                    if misses > max_misses:
+                        break
                     continue
                 key = _row_key(row)
                 if key in keys:
+                    misses += 1
+                    if misses > max_misses:
+                        break
                     continue
                 keys.add(key)
                 rows.append(row)
             # One stray object that looks like a listing is not a result list.
-            if len(rows) >= 2 and len(rows) * 2 >= min(len(arr), max(limit * 2, 100)):
+            if len(rows) >= needed:
                 order += 1
                 found.append((sum(_quality(r) for r in rows), -order, label, rows))
     if len(ld_nodes) >= 2:

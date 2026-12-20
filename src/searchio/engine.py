@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -511,11 +512,17 @@ class Engine:
         # ``if city:`` guard let an empty-city call inherit the previous call's
         # city and silently search the wrong metro (bug 49). An empty city is
         # the honest "answer against the exit IP" request.
-        provider.city = city
         ctx = ProviderContext(
             ladder=self.ladder, settings=self.s,
             session_id=self.ladder.session_id, router=self.router,
         )
+        if isinstance(provider, FacebookMarketplace):
+            # Pass city per-call instead of mutating provider.city on the
+            # shared singleton (concurrent /marketplace calls raced on it).
+            return await provider.find_items(
+                Query(text=text, intent="shopping", k=k), ctx, city=city
+            )
+        provider.city = city
         return await provider.find_items(  # type: ignore[attr-defined]
             Query(text=text, intent="shopping", k=k), ctx
         )
@@ -697,12 +704,24 @@ class Engine:
                 self._redirect_learn(fetched, final)
         if getattr(self.s, "lean_md_alternate", False) or getattr(self.s, "lean_edit_link", False):
             self._learn_alternate(final, res.body, alias=url)
+        from .net.ladder import _FETCH_SESSION
+
         memo = getattr(self, "_read_memo", None)
         if memo:
-            hit = memo.get(final)
+            memo_key = (_FETCH_SESSION.get() or "", final)
+            hit = memo.get(memo_key)
             if hit is not None and hit[0] == _body_key(res.body):
                 doc = hit[1].model_copy()
                 doc.fetched_via = res.via
+                return doc
+        if getattr(self.s, "youtube_watch_details", False):
+            from .leanread import youtube_watch_details
+
+            yt = youtube_watch_details(final, res.body or "")
+            if yt is not None:
+                doc = Doc(url=final, title=yt[0], text=yt[1], fetched_via=res.via)
+                if getattr(self.s, "read_memo", False):
+                    self._memo_put(final, res.body, doc)
                 return doc
         doc = await self._extract(final, res.body)
         if getattr(self.s, "read_links", False):
@@ -714,12 +733,6 @@ class Engine:
                                int(getattr(self.s, "read_links_max", 40) or 0))
             if links:
                 doc.meta["links"] = links
-        if getattr(self.s, "youtube_watch_details", False) and len(doc.text or "") < 1000:
-            from .leanread import youtube_watch_details
-
-            yt = youtube_watch_details(final, res.body or "")
-            if yt is not None:
-                doc.title, doc.text = yt
         via = res.via
         if getattr(self.s, "thin_heavy_rescue", False):
             doc, via = await self._thin_heavy(fetched, final, res, doc)
@@ -811,7 +824,7 @@ class Engine:
         path = Path(self.s.state_dir) / "redirects.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
             tmp.write_text(json.dumps(self._redirects()), encoding="utf-8")
             os.replace(tmp, path)
         except OSError:
@@ -865,11 +878,17 @@ class Engine:
         key = f"{a.scheme}://{a.netloc}".lower()
         if f"{key}{old}" == new.lower():
             return
-        rules = self._redirects().get(key, [])
+        store = self._redirects()
+        rules = store.get(key, [])
         same = [r for r in rules if r[0] == old and r[1] == new]
-        seen = (same[0][2] + 1) if same else 1  # a different target restarts the count
+        prev_seen = same[0][2] if same else 0
+        if prev_seen >= 2:
+            return  # rule is already active and persisted on disk
+        seen = prev_seen + 1  # a different target restarts the count
         rules = [r for r in rules if r[0] != old]
-        self._redirects()[key] = ([[old, new, seen]] + rules)[:self.REDIRECT_RULES_MAX]
+        if len(store) >= 1024 and key not in store:
+            store.pop(next(iter(store)))
+        store[key] = ([[old, new, seen]] + rules)[:self.REDIRECT_RULES_MAX]
         self._redirects_save()
 
     def _redirect_forget(self, url: str) -> None:
@@ -882,11 +901,14 @@ class Engine:
             self._redirects_save()
 
     def _memo_put(self, url: str, body: str, doc: Doc) -> None:
+        from .net.ladder import _FETCH_SESSION
+
         memo = getattr(self, "_read_memo", None)
         if memo is None:
             memo = self._read_memo = OrderedDict()
-        memo[url] = (_body_key(body), doc.model_copy())
-        memo.move_to_end(url)
+        key = (_FETCH_SESSION.get() or "", url)
+        memo[key] = (_body_key(body), doc.model_copy())
+        memo.move_to_end(key)
         while len(memo) > self.READ_MEMO_MAX:
             memo.popitem(last=False)
 
@@ -937,7 +959,12 @@ class Engine:
             if any(getattr(r, "status", 200) != 200 for r in parts):
                 continue
             res = parts[0]
-            built = build(*(r.body or "" for r in parts))
+            bodies = tuple(r.body or "" for r in parts)
+            cut = int(getattr(s, "read_offloop_bytes", 32768) or 0)
+            if cut > 0 and sum(len(b) for b in bodies) >= cut:
+                built = await asyncio.to_thread(build, *bodies)
+            else:
+                built = build(*bodies)
             if built is None:
                 continue
             title, text = built
@@ -1106,18 +1133,30 @@ class Engine:
 
     # ── the swarm ────────────────────────────────────────────────────────────
 
+    def _llm(self):
+        """Lazily create and reuse the LLM client so HTTP/2 + TLS connections
+        stay warm across research() calls instead of re-handshaking every time."""
+        from .swarm.llm import make_client
+
+        key = (
+            getattr(self.s, "llm_provider", ""),
+            getattr(self.s, "model", ""),
+            getattr(self.s, "deepseek_model", ""),
+            getattr(self.s, "deepseek_base_url", ""),
+        )
+        cached = self.__dict__.get("_llm_cached")
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        client, model = make_client(self.s)
+        self.__dict__["_llm_cached"] = (key, client, model)
+        return client, model
+
     async def research(self, question: str, *, progress=None) -> ResearchResult:
         """Run the research swarm. Requires an Anthropic API key."""
-        from .swarm.llm import make_client
         from .swarm.orchestrator import Orchestrator
 
-        client, model = make_client(self.s)
-        try:
-            return await Orchestrator(self, client, model=model, progress=progress).run(question)
-        finally:
-            close = getattr(client, "close", None)
-            if close:
-                await close()
+        client, model = self._llm()
+        return await Orchestrator(self, client, model=model, progress=progress).run(question)
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -1131,13 +1170,16 @@ class Engine:
     )
 
     async def warmup(self) -> None:
-        """Warm the ladder for the providers' hosts (see Ladder.warm).
+        """Warm the ladder for the providers' hosts (see Ladder.warm) and
+        pre-import trafilatura off the event loop so the first read in a
+        long-lived server does not pay the ~2 s cold import penalty."""
+        from .extract import _trafilatura
 
-        For long-lived processes: the MCP and HTTP servers call it at startup
-        (``warmup_on_start``), so the first search runs as fast as the
-        hundredth. A CLI run gains nothing from awaiting it inline.
-        """
-        await self.ladder.warm(list(self.WARM_ORIGINS))
+        await asyncio.gather(
+            self.ladder.warm(list(self.WARM_ORIGINS)),
+            asyncio.to_thread(_trafilatura),
+            return_exceptions=True,
+        )
 
     # ── warm session pool ────────────────────────────────────────────────────
 
@@ -1228,6 +1270,7 @@ class Engine:
                 pool=self.ladder.warmpool,
                 mode=self.s.forms_mode,
                 allow_domains=list(self.s.forms_allow_domains) or None,
+                screenshot_dir=getattr(self.s, "forms_screenshot_dir", ""),
             )
             self.__dict__["_forms"] = fm
         return fm
@@ -1389,8 +1432,19 @@ class Engine:
     async def close(self) -> None:
         # Detached stragglers (fanout_grace_ms) would otherwise run on into a
         # closed ladder and record a failure that is only shutdown.
-        for t in list(self.router._background):
+        bg = list(self.router._background)
+        for t in bg:
             t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
+        llm_cached = self.__dict__.pop("_llm_cached", None)
+        if llm_cached is not None:
+            close_llm = getattr(llm_cached[1], "close", None)
+            if close_llm:
+                try:
+                    await close_llm()
+                except Exception:  # noqa: BLE001 -- shutdown is best effort
+                    pass
         if self.router._health is not None:
             self.router._health.close()
         if getattr(self.router, "_holds", None) is not None:

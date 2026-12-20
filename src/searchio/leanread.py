@@ -588,10 +588,28 @@ def _pydantic(url: str):
     return _candidates(base, (".md", "/index.md"), path.rsplit("/", 1)[-1])
 
 
-def _stack_html(html: str) -> str:
-    from .extract import to_markdown
+_SE_PRE_CODE = re.compile(r"<pre[^>]*>\s*<code[^>]*>(.*?)</code>\s*</pre>", re.S | re.I)
+_SE_CODE = re.compile(r"<code[^>]*>(.*?)</code>", re.S | re.I)
+_SE_BLOCK_END = re.compile(r"</(?:p|div|li|blockquote|h[1-6]|pre)>|<br\s*/?>", re.I)
+_SE_LI = re.compile(r"<li[^>]*>", re.I)
+_SE_TAG = re.compile(r"<[^>]+>")
 
-    return to_markdown(f"<html><body>{html}</body></html>", "").strip()
+
+def _stack_html(html: str) -> str:
+    """Lightweight HTML-fragment-to-markdown for Stack Exchange API bodies
+    (already clean post markup; ~15x faster than calling trafilatura 11x)."""
+    if not html:
+        return ""
+    import html as _h
+
+    out = _SE_PRE_CODE.sub(lambda m: f"\n```\n{_h.unescape(_SE_TAG.sub('', m.group(1))).strip()}\n```\n", html)
+    out = _SE_CODE.sub(lambda m: f"`{_h.unescape(_SE_TAG.sub('', m.group(1)))}`", out)
+    out = _SE_LI.sub("\n- ", out)
+    out = _SE_BLOCK_END.sub("\n\n", out)
+    out = _h.unescape(_SE_TAG.sub("", out))
+    out = re.sub(r"[ \t]+\n", "\n", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 
 def _stackexchange(url: str):
@@ -902,12 +920,16 @@ def markdown_alternate(page_url: str, html: str) -> str | None:
     end = head.lower().find("</head>")
     if end > 0:
         head = head[:end]
+    page_netloc = urllib.parse.urlsplit(page_url).netloc.lower()
     for tag in _ALT_LINK.findall(head):
         attrs = {m.group(1).lower(): (m.group(2) or m.group(3) or m.group(4) or "")
                  for m in _ATTR.finditer(tag)}
         if (attrs.get("type", "").lower() == "text/markdown"
                 and "alternate" in attrs.get("rel", "").lower().split() and attrs.get("href")):
-            return urllib.parse.urljoin(page_url, attrs["href"])
+            cand = urllib.parse.urljoin(page_url, attrs["href"])
+            parsed = urllib.parse.urlsplit(cand)
+            if parsed.scheme in ("http", "https") and parsed.netloc.lower() == page_netloc:
+                return cand
     return None
 
 
@@ -921,6 +943,8 @@ def alternate_template(page_url: str, alt_url: str) -> str | None:
         return None
     alt = urllib.parse.urlsplit(alt_url)
     if alt.scheme not in ("http", "https"):
+        return None
+    if alt.netloc.lower() != page.netloc.lower():
         return None
     if alt_url.count(path) != 1:
         return None

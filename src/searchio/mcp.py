@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hmac
 import json
 import os
 from typing import Any
@@ -101,9 +102,12 @@ async def _warm_lifespan(_server):
     try:
         yield {}
     finally:
-        for t in (task, pool):
-            if t is not None and not t.done():
-                t.cancel()
+        pending = [t for t in (task, pool) if t is not None and not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await shutdown()
 
 
 async def shutdown() -> None:
@@ -154,11 +158,23 @@ class PaymentGate:
         self.spec = spec if spec is not None else os.environ.get("SEARCHIO_MCP_PAYMENT", "")
         self.enabled = bool(self.spec)
 
+    @property
+    def scheme(self) -> str:
+        """Public scheme label for health/diagnostics; never exposes secrets."""
+        if not self.enabled:
+            return "off"
+        if ":" in self.spec:
+            return self.spec.split(":", 1)[0] or "configured"
+        return "configured"
+
     async def verify(self, tool: str, auth: str | None) -> None:
         if not self.enabled:
             return
-        token = self.spec.split(":", 1)[1] if self.spec.startswith("static:") else ""
-        ok = bool(auth) and auth == (f"Bearer {token}" if token else auth)
+        ok = False
+        if self.spec.startswith("static:"):
+            token = self.spec.split(":", 1)[1]
+            if token and isinstance(auth, str):
+                ok = hmac.compare_digest(auth, f"Bearer {token}")
         if ok:
             return
         # 402 Payment Required. The X-Payment header is where a facilitator
@@ -179,16 +195,38 @@ class PaymentGate:
 
 
 _gate = PaymentGate()
+_MCP_SERVER: Any = None
+
+
+def _request_auth() -> str | None:
+    """Read Authorization from the active HTTP MCP request when available,
+    falling back to SEARCHIO_MCP_BEARER for stdio/local callers."""
+    srv = _MCP_SERVER
+    if srv is not None:
+        try:
+            ctx = srv.get_context()
+            rc = getattr(ctx, "request_context", None)
+            req = getattr(rc, "request", None)
+            headers = getattr(req, "headers", None)
+            if headers is not None:
+                val = headers.get("authorization") or headers.get("Authorization")
+                if val is not None:
+                    return str(val)
+                # An HTTP request arrived without an Authorization header: do
+                # not silently fall back to a server-local env bearer.
+                return None
+        except Exception:  # noqa: BLE001 -- no active HTTP request (stdio or unit test)
+            pass
+    return os.environ.get("SEARCHIO_MCP_BEARER")
+
+
+async def _check_gate(tool: str) -> None:
+    await _gate.verify(tool, _request_auth())
 
 
 async def _guarded(tool: str, coro):
     """Run a billable tool under the payment gate and map errors to MCP errors."""
-    # The MCP request's auth reaches the tool as an optional leading argument is
-    # not portable across transports, so the gate reads a process-level token for
-    # stdio and an operator-set expectation for http. A real verifier inspects the
-    # HTTP request; here we surface the 402 shape so clients and proxies can build
-    # against it. When the gate is off this is a no-op.
-    await _gate.verify(tool, os.environ.get("SEARCHIO_MCP_BEARER"))
+    await _check_gate(tool)
     try:
         return await coro
     except PaymentRequired:
@@ -365,13 +403,16 @@ def _flow_tools(mcp: "FastMCP") -> None:
         eng = await _engine()
         act = action.strip().lower()
         if act == "list":
+            await _check_gate("flow")
             return _to_jsonable(eng.flow_list())
         if act == "show":
+            await _check_gate("flow")
             return _to_jsonable(eng.flow_show(name.strip()))
         if act == "run":
             return _to_jsonable(await _guarded("flow", eng.flow_run(
                 name.strip(), values or {}, warm=warm, keep_tab=keep_tab)))
         if act == "patch":
+            await _check_gate("flow")
             p = patch or {}
             return _to_jsonable(eng.flow_patch(
                 name.strip(), int(step), locators=p.get("locators"), value=p.get("value"),
@@ -388,7 +429,9 @@ def build_server() -> "FastMCP":
             "Install it with: pip install 'mcp>=1.8,<2'"
         )
 
+    global _MCP_SERVER
     mcp = FastMCP("searchio", lifespan=_warm_lifespan)
+    _MCP_SERVER = mcp
 
     @mcp.tool()
     async def search(
@@ -645,6 +688,7 @@ def build_server() -> "FastMCP":
     @mcp.tool()
     async def stats() -> dict:
         """Ladder and provider health (per-domain learned tiers, block rates)."""
+        await _check_gate("stats")
         eng = await _engine()
         return _to_jsonable(eng.stats())
 
@@ -662,6 +706,7 @@ def build_server() -> "FastMCP":
                 A quick warm takes about a minute per session.
             mode: quick | full (default: the configured mode).
         """
+        await _check_gate("session_pool")
         eng = await _engine()
         out: dict = {}
         if warm > 0:
@@ -697,6 +742,7 @@ def build_server() -> "FastMCP":
         """
         eng = await _engine()
         if status_only:
+            await _check_gate("site_login")
             return _to_jsonable(eng.login_status(site.strip()))
         return _to_jsonable(await _guarded(
             "site_login", eng.login(site.strip(), by_hand=by_hand, force=force)))
@@ -708,9 +754,9 @@ def build_server() -> "FastMCP":
     @mcp.resource("searchio://health")
     async def health() -> str:
         """Service health as a small JSON object."""
-        eng = await _engine()
+        await _engine()
         return json.dumps({"ok": True, "service": "searchio-mcp",
-                           "payment": _gate.spec or "off"})
+                           "payment": _gate.scheme})
 
     return mcp
 
@@ -740,7 +786,8 @@ def main(argv: list[str] | None = None) -> None:
             mcp.settings.mount_path = args.path
             mcp.run(args.transport)
     finally:
-        asyncio.run(shutdown())
+        if _ENGINE is not None:
+            asyncio.run(shutdown())
 
 
 if __name__ == "__main__":

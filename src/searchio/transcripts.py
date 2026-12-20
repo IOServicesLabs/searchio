@@ -77,13 +77,27 @@ def extract_video_id(target: str) -> str:
     raise TranscriptError("invalid_target", f"could not find a video id in {target!r}")
 
 
-def _load_api():
-    """Import youtube-transcript-api at call time, not module time.
+import threading
+import time
 
-    It is a declared dependency, so this should never fire; kept as a clear
-    error rather than an AttributeError deep in a thread, for editable and
-    partial installs.
-    """
+_API_LOCAL = threading.local()
+_TRANSCRIPT_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, Transcript]] = {}
+_TRANSCRIPT_INFLIGHT: dict[tuple[str, tuple[str, ...]], asyncio.Future] = {}
+_TRANSCRIPT_TTL_S = 1800.0
+_TRANSCRIPT_MAX = 256
+
+
+def clear_transcript_cache() -> None:
+    """Drop in-memory cached transcripts (for tests or forced refreshes)."""
+    _TRANSCRIPT_CACHE.clear()
+
+
+def _load_api():
+    """Return a thread-local YouTubeTranscriptApi instance (reusing its
+    underlying requests.Session across calls on the same worker thread)."""
+    api = getattr(_API_LOCAL, "api", None)
+    if api is not None:
+        return api
     try:
         from youtube_transcript_api import YouTubeTranscriptApi
     except ImportError as exc:  # pragma: no cover - dependency is declared
@@ -91,7 +105,12 @@ def _load_api():
             "youtube-transcript-api is required for transcripts "
             "(pip install youtube-transcript-api)"
         ) from exc
-    return YouTubeTranscriptApi()
+    api = YouTubeTranscriptApi()
+    _API_LOCAL.api = api
+    return api
+
+
+_ORIG_LOAD_API = _load_api
 
 
 def _clean(text: str) -> str:
@@ -114,8 +133,10 @@ async def fetch_transcript(
     target: str,
     *,
     languages: list[str] | tuple[str, ...] = ("en",),
+    use_cache: bool = True,
 ) -> Transcript:
-    """Fetch the caption track of one YouTube video.
+    """Fetch the caption track of one YouTube video (with TTL cache +
+    singleflight coalescing when the default API loader is active).
 
     ``target`` is a watch / youtu.be / shorts / embed / live URL or a bare
     11-char video id. ``languages`` is the preference order: the first
@@ -127,35 +148,75 @@ async def fetch_transcript(
     """
     video_id = extract_video_id(target)
     langs = [l.strip() for l in languages if l and l.strip()] or ["en"]
-    api = _load_api()
-    try:
-        fetched = await asyncio.to_thread(api.fetch, video_id, languages=langs)
-    except Exception as exc:  # noqa: BLE001 -- every yta failure becomes a typed error
-        raise _map_error(exc) from exc
+    cache_ok = use_cache and (_load_api is _ORIG_LOAD_API)
+    cache_key = (video_id, tuple(langs))
+    if cache_ok:
+        hit = _TRANSCRIPT_CACHE.get(cache_key)
+        if hit is not None and hit[0] > time.monotonic():
+            return hit[1].model_copy(deep=True)
+        existing = _TRANSCRIPT_INFLIGHT.get(cache_key)
+        if existing is not None:
+            await asyncio.wait({existing})
+            if not existing.cancelled():
+                return existing.result().model_copy(deep=True)
 
-    segments: list[TranscriptSegment] = []
-    for snip in fetched.snippets:
-        text = _clean(snip.text)
-        if not text:
-            continue
-        start = round(float(snip.start), 2)
-        segments.append(TranscriptSegment(
-            start=start,
-            end=round(float(snip.start) + float(snip.duration), 2),
-            text=text,
-        ))
-    if not segments:
-        raise TranscriptError(
-            "unavailable", f"caption track for {video_id} parsed to zero segments"
+    fut = asyncio.get_running_loop().create_future() if cache_ok else None
+    if fut is not None:
+        _TRANSCRIPT_INFLIGHT[cache_key] = fut
+
+    try:
+        def _fetch_sync():
+            return _load_api().fetch(video_id, languages=langs)
+
+        try:
+            fetched = await asyncio.to_thread(_fetch_sync)
+        except ConfigError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- every yta failure becomes a typed error
+            raise _map_error(exc) from exc
+
+        segments: list[TranscriptSegment] = []
+        for snip in fetched.snippets:
+            text = _clean(snip.text)
+            if not text:
+                continue
+            start = round(float(snip.start), 2)
+            segments.append(TranscriptSegment(
+                start=start,
+                end=round(float(snip.start) + float(snip.duration), 2),
+                text=text,
+            ))
+        if not segments:
+            raise TranscriptError(
+                "unavailable", f"caption track for {video_id} parsed to zero segments"
+            )
+        out = Transcript(
+            video_id=video_id,
+            url=f"https://www.youtube.com/watch?v={video_id}",
+            lang=getattr(fetched, "language_code", "") or langs[0],
+            language=getattr(fetched, "language", "") or "",
+            source="captions",
+            segment_count=len(segments),
+            duration_sec=segments[-1].end,
+            text=" ".join(s.text for s in segments),
+            segments=segments,
         )
-    return Transcript(
-        video_id=video_id,
-        url=f"https://www.youtube.com/watch?v={video_id}",
-        lang=getattr(fetched, "language_code", "") or langs[0],
-        language=getattr(fetched, "language", "") or "",
-        source="captions",
-        segment_count=len(segments),
-        duration_sec=segments[-1].end,
-        text=" ".join(s.text for s in segments),
-        segments=segments,
-    )
+        if cache_ok:
+            if len(_TRANSCRIPT_CACHE) >= _TRANSCRIPT_MAX:
+                _TRANSCRIPT_CACHE.pop(next(iter(_TRANSCRIPT_CACHE)))
+            _TRANSCRIPT_CACHE[cache_key] = (time.monotonic() + _TRANSCRIPT_TTL_S, out)
+        if fut is not None and not fut.done():
+            fut.set_result(out)
+        return out
+    except asyncio.CancelledError:
+        if fut is not None and not fut.done():
+            fut.cancel()
+        raise
+    except BaseException as exc:
+        if fut is not None and not fut.done():
+            fut.set_exception(exc)
+            fut.exception()
+        raise
+    finally:
+        if fut is not None and _TRANSCRIPT_INFLIGHT.get(cache_key) is fut:
+            _TRANSCRIPT_INFLIGHT.pop(cache_key, None)

@@ -320,6 +320,11 @@ class _State:
         self._lock = threading.RLock()
         self._doc: dict[str, Any] | None = None
 
+    def _ipc_lock(self):
+        from .net.filelock import InterProcessLock
+
+        return InterProcessLock(self.path.with_name(self.path.name + ".lock"), timeout_s=10.0)
+
     def _load(self) -> dict[str, Any]:
         if self._doc is None:
             try:
@@ -347,7 +352,8 @@ class _State:
             return dict(row) if isinstance(row, dict) else {}
 
     def put(self, site: str, **changes: Any) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._ipc_lock():
+            self._doc = None  # re-read under cross-process lock so sibling updates are not clobbered
             doc = self._load()
             row = doc["sites"].get(site)
             row = dict(row) if isinstance(row, dict) else {}
@@ -357,17 +363,25 @@ class _State:
             return dict(row)
 
     def drop(self, site: str) -> None:
-        with self._lock:
+        with self._lock, self._ipc_lock():
+            self._doc = None
             doc = self._load()
             if doc["sites"].pop(site, None) is not None:
                 self._save(doc)
 
     def _save(self, doc: dict[str, Any]) -> None:
-        tmp = self.path.with_name(self.path.name + f".tmp-{os.getpid()}")
+        tmp = self.path.with_name(self.path.name + f".tmp-{os.getpid()}-{_secrets.token_hex(3)}")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(doc, indent=1), encoding="utf-8")
-            os.replace(tmp, self.path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, self.path)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         except OSError:
             try:
                 tmp.unlink()
@@ -496,17 +510,29 @@ class LoginManager:
             key = entry.site
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            try:
-                if by_hand:
-                    return await self._by_hand(key, entry, target, timeout_s, cancel, done, on_window)
-                return await self._scripted_entry(key, entry, force, timeout_s, auto)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 -- the contract is "returns a dict"
-                # The type only: a message can quote a script, and a script carries values.
-                log.warning("login: %s failed with %s", key, type(exc).__name__)
-                return self._result(key, False, "by_hand" if by_hand else "scripted", "failed",
-                                    next_step="try again; if it repeats, " + self._hand_hint(key))
+            return await self._login_locked(
+                key, entry, target, force=force, by_hand=by_hand,
+                timeout_s=timeout_s, cancel=cancel, done=done,
+                on_window=on_window, auto=auto,
+            )
+
+    async def _login_locked(
+        self, key: str, entry: LoginEntry | None, target: str, *,
+        force: bool = False, by_hand: bool = False, timeout_s: float | None = None,
+        cancel: asyncio.Event | None = None, done: asyncio.Event | None = None,
+        on_window: Any = None, auto: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            if by_hand:
+                return await self._by_hand(key, entry, target, timeout_s, cancel, done, on_window)
+            return await self._scripted_entry(key, entry, force, timeout_s, auto)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- the contract is "returns a dict"
+            # The type only: a message can quote a script, and a script carries values.
+            log.warning("login: %s failed with %s", key, type(exc).__name__)
+            return self._result(key, False, "by_hand" if by_hand else "scripted", "failed",
+                                next_step="try again; if it repeats, " + self._hand_hint(key))
 
     def status(self, site: str = "") -> dict[str, Any]:
         """Every listed site and every saved session: who, how, how old.
@@ -617,10 +643,11 @@ class LoginManager:
         return wp._PoolSidecar(
             script=str(getattr(s, "sidecar_script", "") or ""),
             port=wp._free_port(),
-            token=str(getattr(s, "sidecar_token", "") or ""),
+            token=str(getattr(s, "sidecar_token", "") or "") or _secrets.token_urlsafe(24),
             python=str(getattr(s, "sidecar_python", "") or ""),
             proxy=str(getattr(s, "browser_proxy", "") or "") or str(getattr(s, "proxy", "") or ""),
             autostart=True,
+            adopt_existing=False,
             boot_timeout_s=self._f("sidecar_boot_timeout_s", 120.0),
             request_timeout_s=self._f("tier2_timeout_s", 90.0),
             env=env,
@@ -659,7 +686,7 @@ class LoginManager:
                 busy = bool(_LOCKED_RE.search(str(boot.get("error") or "")))
                 raise _Stop("profile_busy" if busy else "browser_unavailable")
         except asyncio.CancelledError:
-            await asyncio.shield(self._close_client(client, flush=False))
+            await self._finish_cleanup(self._close_client(client, flush=False))
             raise
         except _Stop:
             await self._close_client(client, flush=False)
@@ -831,7 +858,7 @@ class LoginManager:
             except Exception:  # noqa: BLE001
                 pass
             finally:
-                await asyncio.shield(self._close_client(client))
+                await self._finish_cleanup(self._close_client(client))
 
     async def _look(self, client: Any, tab: str, site: str) -> tuple[dict | None, list[dict]]:
         facts = await page_facts(client, tab)
@@ -1052,7 +1079,7 @@ class LoginManager:
                     except Exception:  # noqa: BLE001 -- best effort: the tab idles out by itself
                         pass
             if client is not None:
-                await asyncio.shield(self._close_client(client))
+                await self._finish_cleanup(self._close_client(client))
 
     async def _flow_in_profile(self, entry: LoginEntry, values: dict[str, str], store: Any) -> dict[str, Any]:
         """Replay the flow in the site's own browser profile, then judge the
@@ -1202,7 +1229,7 @@ class LoginManager:
             return self._result(site, True, "by_hand", "signed_in", saved=True,
                                 next_step="read the site: every read now carries this session")
         finally:
-            await asyncio.shield(self._close_client(client))
+            await self._finish_cleanup(self._close_client(client))
 
     # -- the read hook (Ladder.fetch) ---------------------------------------------------
 
@@ -1314,6 +1341,24 @@ class LoginManager:
             self._state.put(entry.site, walled_at=self._clock())
         return res
 
+    @staticmethod
+    async def _finish_cleanup(coro: Any) -> None:
+        """Complete browser shutdown before releasing the site lock, even if
+        the enclosing login task was cancelled or timed out."""
+        task = asyncio.ensure_future(coro)
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:  # noqa: BLE001
+                break
+        if not task.cancelled():
+            task.exception()  # mark retrieved
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def _auto_login(self, entry: LoginEntry, why: str) -> bool:
         """One bounded automatic sign-in. True when the site is signed in
         now (by this call, or by another reader that got there first)."""
@@ -1321,31 +1366,34 @@ class LoginManager:
         entered = self._clock()
         lock = self._locks.setdefault(site, asyncio.Lock())
         waited = lock.locked()
-        if waited:
-            async with lock:
-                pass
-        self._state.reload()
-        row = self._state.get(site)
-        if waited and _num(row, "last_ok") >= entered:
-            return True
-        interval = max(0.0, self._f("login_relogin_interval_s", 900.0))
-        last_auto = _num(row, "last_auto")
-        if last_auto and self._clock() - last_auto < interval:
-            return False
-        if row.get("last_reason") not in (None, "", "ok"):
-            # The last attempt did not end signed in: a person decides what
-            # happens next, a read does not send the password again.
-            return False
-        self._state.put(site, last_auto=self._clock())
-        log.info("login: %s reads as logged out (%s); signing in again", site, why)
-        try:
-            res = await self.login(site, force=True, auto=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 -- a sign-in never fails a read
-            log.debug("login: automatic sign-in failed: %s", type(exc).__name__)
-            return False
-        return bool(res.get("ok"))
+        # Hold the site lock across the state check, last_auto stamp, and the
+        # sign-in itself so N concurrent login-wall hits coalesce into 1 attempt
+        # instead of sending N consecutive password submissions.
+        async with lock:
+            self._state.reload()
+            row = self._state.get(site)
+            if waited and _num(row, "last_ok") >= entered:
+                return True
+            interval = max(0.0, self._f("login_relogin_interval_s", 900.0))
+            last_auto = _num(row, "last_auto")
+            if last_auto and self._clock() - last_auto < interval:
+                return False
+            if row.get("last_reason") not in (None, "", "ok"):
+                # The last attempt did not end signed in: a person decides what
+                # happens next, a read does not send the password again.
+                return False
+            self._state.put(site, last_auto=self._clock())
+            log.info("login: %s reads as logged out (%s); signing in again", site, why)
+            self.creds.refresh()
+            fresh_entry = self.creds.for_host(site) or entry
+            try:
+                res = await self._login_locked(site, fresh_entry, site, force=True, auto=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- a sign-in never fails a read
+                log.debug("login: automatic sign-in failed: %s", type(exc).__name__)
+                return False
+            return bool(res.get("ok"))
 
 
 def _host_in(host: str, site: str) -> bool:

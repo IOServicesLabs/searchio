@@ -473,7 +473,11 @@ class MarketplaceItems(Provider):
         if allowed and landed and not _domain_allowed(landed, allowed):
             raise ProviderError(self.name, f"{doc.domain}: redirected off-scope to {landed}")
 
-        items = items_from_html(res.body, page, source=doc.domain)
+        body = res.body or ""
+        if len(body) >= 32768:
+            items = await asyncio.to_thread(items_from_html, body, page, doc.domain)
+        else:
+            items = items_from_html(body, page, source=doc.domain)
         if items:
             # A product page's OWN product, not its carousel (bug 118): every
             # Product node used to go out as a listing for the query, so the

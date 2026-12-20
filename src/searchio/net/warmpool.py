@@ -287,6 +287,9 @@ CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     n    INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_hosts_host ON hosts(host);
+CREATE INDEX IF NOT EXISTS idx_sessions_state_ready ON sessions(state, ready_at);
+CREATE INDEX IF NOT EXISTS idx_needs_last ON needs(last);
 """
 
 _CRED_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@")
@@ -350,13 +353,19 @@ def valid_proxy(entry: Any) -> bool:
     return parts.scheme.lower() in PROXY_SCHEMES and bool(parts.hostname)
 
 
+_EGRESS_LABEL_RE = re.compile(r"^px-[0-9a-f]{8}$")
+
+
 def egress_label(proxy: Any) -> str:
     """The name an egress goes by in ``status()``, the log and the store:
     ``direct`` for no proxy of its own, else ``px-`` and eight hex digits of
-    a hash. Stable for one proxy URL; never the URL, never a credential."""
+    a hash. Stable for one proxy URL; never the URL, never a credential.
+    Idempotent when passed an already-hashed ``px-xxxxxxxx`` label."""
     raw = str(proxy or "").strip()
-    if not raw:
+    if not raw or raw == "direct":
         return "direct"
+    if _EGRESS_LABEL_RE.match(raw):
+        return raw
     return "px-" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:8]
 
 
@@ -416,7 +425,13 @@ def norm_host(host: Any) -> str:
     return h[4:] if h.startswith("www.") else h
 
 
-def _pid_alive_windows(pid: int) -> bool:
+_K32: Any = None
+
+
+def _win_kernel32():
+    global _K32
+    if _K32 is not None:
+        return _K32
     import ctypes
     from ctypes import wintypes
 
@@ -425,8 +440,16 @@ def _pid_alive_windows(pid: int) -> bool:
     k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     k32.GetExitCodeProcess.restype = wintypes.BOOL
     k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
     k32.CloseHandle.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _K32 = (ctypes, wintypes, k32)
+    return _K32
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    ctypes, wintypes, k32 = _win_kernel32()
     handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         # Access denied means it exists and is somebody else's.
@@ -478,19 +501,12 @@ def proc_start(pid: Any) -> str:
         return ""
     try:
         if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
-
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            ctypes, wintypes, k32 = _win_kernel32()
             handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not handle:
                 return ""
             try:
                 times = [wintypes.FILETIME() for _ in range(4)]
-                k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
                 if not k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
                     return ""
                 return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
@@ -661,16 +677,7 @@ class _PoolSidecar(sidecar_mod.SidecarClient):
         return self._resolved_python
 
     async def close(self) -> None:
-        http, self._client = self._client, None
-        if http is not None:
-            try:
-                await http.aclose()
-            except Exception:  # noqa: BLE001 -- the process kill below is what matters
-                pass
-        if self._proc is not None:
-            # With the HTTP client gone the parent's close() only reaps the
-            # process tree: nothing in it is bound to this loop.
-            await asyncio.to_thread(asyncio.run, sidecar_mod.SidecarClient.close(self))
+        await sidecar_mod.SidecarClient.close(self)
 
 
 def session_env(session: WarmSession, *, visible: bool = False, tabs: int = 4,
@@ -738,6 +745,7 @@ class _Store:
                     have = {str(r[1]) for r in db.execute("PRAGMA table_info(hosts)").fetchall()}
                     if "wall_spec" not in have:
                         raise
+            db.execute("PRAGMA busy_timeout=5000")
             db.execute("PRAGMA journal_mode=WAL")
             # WAL keeps the file consistent without a sync per commit, and a
             # lease is written on the fetch path.
@@ -859,6 +867,11 @@ class WarmPool:
                        "burned": 0}
         self._launch_streak = 0
         self._launch_after = 0.0
+        self._launch_sem = asyncio.Semaphore(
+            max(1, int(getattr(settings, "warm_pool_max_cold_launches", 2) or 2))
+        )
+        self._last_fail_warn = 0.0
+        self._suppressed_fails = 0
         self._warm_streak = 0
         self._warm_after = 0.0
         self._python = ""  # interpreter the first sidecar resolved
@@ -919,23 +932,50 @@ class WarmPool:
     def _fail(self, exc: BaseException, what: str) -> None:
         self.errors += 1
         self.last_error = _scrub(f"{type(exc).__name__}: {exc}")[:200]
-        if self.errors == 1:
-            log.warning("warm pool: %s (%s)", self.last_error, what)
+        now = time.monotonic()
+        if self.errors == 1 or (now - self._last_fail_warn) >= 60.0:
+            sup = self._suppressed_fails
+            self._last_fail_warn = now
+            self._suppressed_fails = 0
+            if sup:
+                log.warning("warm pool: %s (%s; %d earlier errors suppressed)",
+                            self.last_error, what, sup)
+            else:
+                log.warning("warm pool: %s (%s)", self.last_error, what)
         else:
+            self._suppressed_fails += 1
             log.debug("warm pool: %s (%s)", self.last_error, what)
 
     # -- store reads ---------------------------------------------------------
+
+    def _hydrate(self, s: WarmSession | None) -> WarmSession | None:
+        """Resolve an on-disk egress label (``px-xxxxxxxx``) back to the
+        configured proxy URL in memory so plaintext credentials never touch
+        ``pool.sqlite3``."""
+        if s is not None and s.proxy and _EGRESS_LABEL_RE.match(s.proxy):
+            proxies, _ = self._proxy_config()
+            by_label = {egress_label(p): p for p in proxies}
+            resolved = by_label.get(s.proxy)
+            if resolved:
+                s.proxy = resolved
+        return s
 
     def _sessions(self, states: tuple[str, ...] = ()) -> list[WarmSession]:
         sql = f"SELECT {_COLS} FROM sessions"
         if states:
             sql += " WHERE state IN (" + ",".join("?" * len(states)) + ")"
         rows = self._store.read(sql + " ORDER BY created, id", tuple(states), "session read")
-        return [s for s in map(_session_from_row, rows) if s is not None]
+        out: list[WarmSession] = []
+        for row in rows:
+            s = _session_from_row(row)
+            if s is not None:
+                self._hydrate(s)
+                out.append(s)
+        return out
 
     def _get(self, sid: str) -> WarmSession | None:
         rows = self._store.read(f"SELECT {_COLS} FROM sessions WHERE id = ?", (sid,), "session read")
-        return _session_from_row(rows[0]) if rows else None
+        return self._hydrate(_session_from_row(rows[0])) if rows else None
 
     def _usable(self) -> int:
         rows = self._store.read(
@@ -1003,11 +1043,12 @@ class WarmPool:
         return _PoolSidecar(
             script=str(getattr(s, "sidecar_script", "") or ""),
             port=_free_port(),
-            token=str(getattr(s, "sidecar_token", "") or ""),
+            token=str(getattr(s, "sidecar_token", "") or "") or secrets.token_urlsafe(24),
             python=str(getattr(s, "sidecar_python", "") or "") or self._python,
             proxy=session.proxy or str(getattr(s, "browser_proxy", "") or "")
             or str(getattr(s, "proxy", "") or ""),
             autostart=True,
+            adopt_existing=False,
             boot_timeout_s=self._f("sidecar_boot_timeout_s", 120.0),
             request_timeout_s=self._f("tier2_timeout_s", 90.0),
             env=session_env(session, visible=bool(getattr(s, "warm_pool_visible", False)),
@@ -1095,13 +1136,16 @@ class WarmPool:
         if live is not None and live.client is client:
             del self._clients[sid]
         self._closing.add(sid)
+        closed_ok = False
         try:
             await self._close_client(client, flush=flush, grace_s=grace_s)
+            closed_ok = True
         finally:
             self._closing.discard(sid)
-            self._store.write(
-                "UPDATE sessions SET hot_owner = '' WHERE id = ? AND hot_owner = ?",
-                (sid, self._me), "hot mark")
+            if closed_ok:
+                self._store.write(
+                    "UPDATE sessions SET hot_owner = '' WHERE id = ? AND hot_owner = ?",
+                    (sid, self._me), "hot mark")
 
     def _register(self, sid: str, client: Any, *, leased: bool) -> _Live:
         live = _Live(client, self._clock(), leased)
@@ -1133,26 +1177,27 @@ class WarmPool:
     async def _open(self, s: WarmSession, *, budget_s: float) -> Any:
         """Launch a browser on the session's profile. A launch that fails is
         closed here (nothing to flush) and the failure re-raised."""
-        clear_stale_singleton(s.profile_dir)
-        client = self._launcher(s)
-        if inspect.isawaitable(client):
-            client = await client
-        self._busy[s.id] = client
-        try:
-            await asyncio.wait_for(self._boot(client, s), timeout=max(1.0, budget_s))
-        except BaseException:
+        async with self._launch_sem:
+            clear_stale_singleton(s.profile_dir)
+            client = self._launcher(s)
+            if inspect.isawaitable(client):
+                client = await client
+            self._busy[s.id] = client
             try:
-                await self._close_client(client, flush=False)
-            finally:
-                self._busy.pop(s.id, None)
-            raise
-        self._busy.pop(s.id, None)
-        self._launch_streak = 0
-        self._launch_after = 0.0
-        self._refusals.pop(s.id, None)
-        if not self._python:
-            self._python = str(getattr(client, "resolved_python", "") or "")
-        return client
+                await asyncio.wait_for(self._boot(client, s), timeout=max(1.0, budget_s))
+            except BaseException:
+                try:
+                    await self._close_client(client, flush=False)
+                finally:
+                    self._busy.pop(s.id, None)
+                raise
+            self._busy.pop(s.id, None)
+            self._launch_streak = 0
+            self._launch_after = 0.0
+            self._refusals.pop(s.id, None)
+            if not self._python:
+                self._python = str(getattr(client, "resolved_python", "") or "")
+            return client
 
     def _launch_failed(self, s: WarmSession, exc: BaseException) -> tuple[str, bool]:
         """Count a failed launch. Returns (reason, the profile is at fault).
@@ -1292,18 +1337,21 @@ class WarmPool:
             self._fail(exc, "acquire")
             return None
 
-    def _host_walls(self, host: str, now: float, *, skip: str = "") -> tuple[list[str], bool]:
+    def _host_walls(self, host: str, now: float, *, skip: str = "",
+                    egress: str = "") -> tuple[list[str], bool]:
         """(sessions ``host`` refused inside the wall TTL and has not let
-        through since, whether any session read it in that time). A wall
-        from a visit ahead of need is not counted: a host is never hard on
-        speculative evidence."""
+        through since, whether any session read it in that time). When
+        ``egress`` is provided, restricts evidence to sessions on that egress
+        label so a burned proxy never poisons healthy egresses."""
         since = now - self._f("warm_pool_wall_ttl_s", 21600.0)
         walled: list[str] = []
         passed = False
-        for sid, last_pass, last_wall, spec in self._store.read(
-                "SELECT h.session_id, h.last_pass, h.last_wall, h.wall_spec FROM hosts h "
+        for sid, last_pass, last_wall, spec, s_proxy in self._store.read(
+                "SELECT h.session_id, h.last_pass, h.last_wall, h.wall_spec, s.proxy FROM hosts h "
                 "JOIN sessions s ON s.id = h.session_id "
                 "WHERE h.host = ? AND s.state <> 'retired'", (host,), "host read"):
+            if egress and egress_label(s_proxy) != egress:
+                continue
             last_pass, last_wall = _as_float(last_pass), _as_float(last_wall)
             if last_pass > since:
                 passed = True
@@ -1312,15 +1360,31 @@ class WarmPool:
                 walled.append(str(sid))
         return walled, passed
 
-    def refuses(self, host: str) -> bool:
-        """Whether ``host`` turns every identity of this pool away: it
-        refused ``HARD_HOST_SESSIONS`` of them recently and passed none. A
-        fetch then keeps its own answer instead of spending more sessions.
-        Never raises."""
+    def refuses(self, host: str, *, egress: str = "") -> bool:
+        """Whether ``host`` turns every identity of this pool (or the given
+        ``egress``) away: it refused ``HARD_HOST_SESSIONS`` of them recently
+        and passed none. When multiple proxies are configured, returns True
+        only when every active egress is refused (so one blocked proxy never
+        disables healthy egresses). Never raises."""
         try:
             if self._why_not():
                 return False
-            walled, passed = self._host_walls(norm_host(host), self._clock())
+            h = norm_host(host)
+            now = self._clock()
+            if egress:
+                walled, passed = self._host_walls(h, now, egress=egress)
+                return not passed and len(walled) >= HARD_HOST_SESSIONS
+            proxies, _ = self._proxy_config()
+            if len(proxies) > 1:
+                down = {lbl for lbl, (_f, _t, until, _n) in self._egress_state().items() if until > now}
+                active = [egress_label(p) for p in proxies if egress_label(p) not in down]
+                if active:
+                    for lbl in active:
+                        walled, passed = self._host_walls(h, now, egress=lbl)
+                        if passed or len(walled) < HARD_HOST_SESSIONS:
+                            return False
+                    return True
+            walled, passed = self._host_walls(h, now)
             return not passed and len(walled) >= HARD_HOST_SESSIONS
         except Exception as exc:  # noqa: BLE001
             self._fail(exc, "host read")
@@ -1508,6 +1572,7 @@ class WarmPool:
             live = self._clients.get(s.id)
             if (live is not None and live.leased) or not self._mine_or_free(s):
                 continue
+            hot_rank = 0 if live is not None else 1
             if last_pass > 0 and last_pass >= last_wall:
                 if now - last_pass < _HOST_REST_S:
                     # It read this host seconds ago. Its browser spaces two
@@ -1518,7 +1583,9 @@ class WarmPool:
                 else:
                     key = (0, -last_pass, s.id)
             else:
-                key = (1, s.last_used, s.id)
+                # Preserve LRU rotation across identities while preferring an
+                # already-hot standby over a cold spawn when last_used ties.
+                key = (1, s.last_used, hot_rank, s.id)
             ranked.append((key, s))
         ranked.sort(key=lambda pair: pair[0])
         return [s for _key, s in ranked]
@@ -1746,8 +1813,11 @@ class WarmPool:
         elif outcome == "block":
             limit = self._i("warm_pool_max_blocks", 3)
             limit = limit if limit > 0 else 1 << 30
-            # A host that refuses every identity says nothing about this one.
-            others, passed = self._host_walls(host, now, skip=sid) if host else ([], False)
+            # A host that refuses every identity (on this egress) says nothing about this one.
+            proxies, _ = self._proxy_config()
+            cur_s = self._get(sid) if len(proxies) > 1 else None
+            eg = egress_label(cur_s.proxy) if cur_s is not None else ""
+            others, passed = self._host_walls(host, now, skip=sid, egress=eg) if host else ([], False)
             hard = not passed and len(others) + 1 >= HARD_HOST_SESSIONS
             inc = 0 if hard else 1
             q_limit = (1 << 30) if retire_burned else limit
@@ -2062,9 +2132,12 @@ class WarmPool:
             return None if bad else ""
         now = self._clock() if now is None else now
         down = {label for label, (_f, _t, until, _n) in self._egress_state().items() if until > now}
-        load = {str(p): _as_int(n) for p, n in self._store.read(
-            "SELECT proxy, COUNT(*) FROM sessions "
-            "WHERE state IN ('new','warming','ready','leased') GROUP BY proxy", (), "proxy read")}
+        load: dict[str, int] = {}
+        for p, n in self._store.read(
+                "SELECT proxy, COUNT(*) FROM sessions "
+                "WHERE state IN ('new','warming','ready','leased') GROUP BY proxy", (), "proxy read"):
+            lbl = egress_label(p)
+            load[lbl] = load.get(lbl, 0) + _as_int(n)
         best: tuple[int, int] | None = None
         pick: str | None = None
         for i, proxy in enumerate(proxies):
@@ -2073,7 +2146,7 @@ class WarmPool:
                 continue
             if kind and self._pace(label, now, kind, (planned or {}).get(label, 0))[0] > 0:
                 continue
-            key = (load.get(proxy, 0), i)
+            key = (load.get(label, 0), i)
             if best is None or key < best:
                 best, pick = key, proxy
         return pick
@@ -2087,6 +2160,11 @@ class WarmPool:
             proxy = self._next_proxy(now)
             if proxy is None:
                 return None  # proxies are configured and none is usable
+        # Store only the opaque egress label (px-xxxxxxxx) on disk when the
+        # proxy comes from configured proxies so plaintext credentials are never
+        # persisted in pool.sqlite3; _hydrate() resolves it back in memory.
+        proxies_cfg, _ = self._proxy_config()
+        stored_proxy = egress_label(proxy) if (proxy and proxy in proxies_cfg) else proxy
         for _ in range(3):
             sid = "ws-" + secrets.token_hex(4)
             profile = self._profiles / sid
@@ -2103,7 +2181,7 @@ class WarmPool:
                 "viewport_w, viewport_h, proxy, seed) SELECT ?, ?, 'new', ?, ?, ?, ?, ?, ? "
                 "WHERE (SELECT COUNT(*) FROM sessions "
                 "WHERE state IN ('new','warming','ready','leased')) < ?",
-                (sid, str(profile), now, now, w, h, proxy,
+                (sid, str(profile), now, now, w, h, stored_proxy,
                  self._sys.randrange(1, 2**31 - 1), limit), "session create")
             if n == 1:
                 self._bump("created")
@@ -2678,6 +2756,17 @@ class WarmPool:
         return True
 
     # -- status --------------------------------------------------------------
+
+    def active_count(self) -> int:
+        """Fast 1-query count of ready + leased sessions (avoids full status()
+        aggregation on Ladder._warm_lease's hot path)."""
+        if not self._store.ok:
+            return 0
+        rows = self._store.read(
+            "SELECT COUNT(*) FROM sessions WHERE state IN ('ready', 'leased')",
+            (), "active_count",
+        )
+        return int(rows[0][0]) if rows else 0
 
     def status(self) -> dict:
         """Counts and one line per session. Never a cookie value, never a

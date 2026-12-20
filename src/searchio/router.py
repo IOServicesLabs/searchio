@@ -415,33 +415,45 @@ class Router:
                 out.elapsed_ms = 0
                 return out
         if self.s.singleflight:
-            while (fut := self._inflight.get(key)) is not None:
+            while (inflight := self._inflight.get(key)) is not None:
+                leader_k, fut = inflight
+                if self.s.qcache_k_superset and q.k > leader_k:
+                    # Waiter asks for more docs than the in-flight leader is
+                    # fetching: do not serve a truncated k=5 answer to a k=20 ask.
+                    break
                 # wait(), not shield(): a cancelled LEADER must not cancel
                 # its waiters -- one of them runs the fan-out instead.
                 await asyncio.wait({fut})
                 if not fut.cancelled():
-                    return self._copy(fut.result())
+                    out = self._copy(fut.result())
+                    if self.s.qcache_k_superset:
+                        out.docs = out.docs[:q.k]
+                    return out
             fut = asyncio.get_running_loop().create_future()
-            self._inflight[key] = fut
+            owns_slot = key not in self._inflight
+            if owns_slot:
+                self._inflight[key] = (q.k, fut)
+        else:
+            owns_slot = False
         try:
             res = await self._search(q, fanout=fanout, allow_expensive=allow_expensive)
         except asyncio.CancelledError:
-            if self.s.singleflight:
+            if owns_slot:
                 fut.cancel()
             raise
         except BaseException as exc:
-            if self.s.singleflight and not fut.done():
+            if owns_slot and not fut.done():
                 fut.set_exception(exc)
                 fut.exception()  # mark retrieved: a waiter-less failure is not "never retrieved"
             raise
         finally:
-            if self.s.singleflight:
+            if owns_slot:
                 self._inflight.pop(key, None)
         if not res.docs and ttl > 0 and self.s.offline_stale_s > 0:
             stale = self._stale_answer(key, res)
             if stale is not None:
                 res = stale
-        if self.s.singleflight and not fut.done():
+        if owns_slot and not fut.done():
             fut.set_result(res)
         # Only an answer is remembered: an empty or all-failed fan-out is
         # weather, and caching it would pin the outage for the TTL.
@@ -523,7 +535,7 @@ class Router:
             t.add_done_callback(lambda t, p=p: landed(p, t))
 
     async def _gather(self, providers: list[Provider], q: Query, ctx: ProviderContext,
-                      spares: list[Provider] = ()):
+                      spares: list[Provider] = (), late_out: list | None = None):
         """Run every provider call; return ``(results, late)``.
 
         With ``fanout_grace_ms`` off this is a plain gather. On, the fan-out
@@ -612,7 +624,8 @@ class Router:
                 late_tasks.append((p, t))
                 self._background.add(t)
                 t.add_done_callback(self._background.discard)
-        #: Read by _search right after this returns (no await in between).
+        if late_out is not None:
+            late_out.extend(late_tasks)
         self._late_tasks = late_tasks
         return results, late
 
@@ -672,7 +685,8 @@ class Router:
         )
         spares = ([p for p in self._ranked(q, allow_expensive) if p not in providers]
                   if self.s.backup_provider_ms > 0 else [])
-        results, late = await self._gather(providers, q, ctx, spares)
+        late_tasks: list = []
+        results, late = await self._gather(providers, q, ctx, spares, late_out=late_tasks)
         res = self._assemble(q, results, late, skipped, started)
         if self.s.search_wall_rescue and not allow_expensive and self._web_walled(res):
             # Every general web engine in the fan-out came back empty-handed
@@ -685,7 +699,7 @@ class Router:
                 results = list(results) + list(more)
                 res = self._assemble(q, results, late, skipped, started)
         if late and self.s.late_merge:
-            res._late = (list(self._late_tasks), list(results), skipped, started)
+            res._late = (late_tasks, list(results), skipped, started)
         return res
 
     async def search_stream(

@@ -167,6 +167,7 @@ async def apply_to_engine(
     state: dict[str, Any],
     *,
     save_path: str = "",
+    allowed_dir: str | Any = None,
 ) -> dict[str, Any]:
     """Inject a handoff artifact into an engine/sidecar session and resume.
 
@@ -176,12 +177,26 @@ async def apply_to_engine(
     LIVE jar; ``session_save`` persists the artifact to disk when a path
     is given (operator-managed session files survive a sidecar restart).
     """
+    target_path = save_path
+    if save_path:
+        if "\x00" in save_path or ".." in save_path.replace("\\", "/").split("/"):
+            raise LoginHandoffError("invalid save_path: path traversal is not allowed")
+        if allowed_dir is not None:
+            from pathlib import Path
+            base = Path(allowed_dir).expanduser().resolve()
+            p = Path(save_path)
+            cand = (base / p).resolve() if not p.is_absolute() else p.resolve()
+            try:
+                cand.relative_to(base)
+            except ValueError:
+                raise LoginHandoffError("invalid save_path: must stay inside allowed_dir") from None
+            target_path = str(cand)
     res = await sidecar.call("storage_state_set", {"storage_state": state})
     if not res.get("ok"):
         raise LoginHandoffError(f"engine rejected the session: {res.get('error')}")
     out: dict[str, Any] = {"applied": res, "saved": None}
-    if save_path:
-        saved = await sidecar.call("session_save", {"path": save_path})
+    if target_path:
+        saved = await sidecar.call("session_save", {"path": target_path})
         if not saved.get("ok"):
             raise LoginHandoffError(f"session did not persist: {saved.get('error')}")
         out["saved"] = saved
@@ -240,13 +255,35 @@ class PatchrightDriver:
                 "request_human_login"
             ) from exc
         self._pw = await async_playwright().start()
-        kwargs: dict[str, Any] = {"headless": False, **self._launch_kwargs}
-        if self._proxy:
-            kwargs["proxy"] = {"server": self._proxy}
-        self._browser = await self._pw.chromium.launch(**kwargs)
-        self._context = await self._browser.new_context()
-        page = await self._context.new_page()
-        await page.goto(url)
+        try:
+            kwargs: dict[str, Any] = {"headless": False, **self._launch_kwargs}
+            if self._proxy:
+                from urllib.parse import urlsplit
+                p = urlsplit(self._proxy)
+                if p.username or p.password:
+                    hostport = p.hostname or ""
+                    if ":" in hostport:
+                        hostport = f"[{hostport}]"
+                    if p.port:
+                        hostport = f"{hostport}:{p.port}"
+                    proxy_cfg: dict[str, str] = {"server": f"{p.scheme}://{hostport}"}
+                    if p.username:
+                        proxy_cfg["username"] = p.username
+                    if p.password:
+                        proxy_cfg["password"] = p.password
+                    kwargs["proxy"] = proxy_cfg
+                else:
+                    kwargs["proxy"] = {"server": self._proxy}
+            self._browser = await self._pw.chromium.launch(**kwargs)
+            self._context = await self._browser.new_context()
+            page = await self._context.new_page()
+            await page.goto(url)
+        except BaseException:
+            try:
+                await self.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     async def poll_logged_in(self) -> bool:
         cookies = await self._context.cookies()
@@ -268,13 +305,18 @@ class PatchrightDriver:
         )
 
     async def close(self) -> None:
-        # Both halves always run: a browser that refuses to close must not
-        # leave the playwright driver process behind (iteration 47 rider).
+        # Both halves always run: a hung browser.close() is bounded so
+        # playwright.stop() still runs inside CLOSE_TIMEOUT_S, while real
+        # browser close errors still surface after pw.stop() completes.
         try:
             if self._browser is not None:
-                await self._browser.close()
+                try:
+                    await asyncio.wait_for(self._browser.close(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
         finally:
             self._browser = None
+            self._context = None
             if self._pw is not None:
                 pw, self._pw = self._pw, None
                 await pw.stop()

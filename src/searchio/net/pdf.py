@@ -21,7 +21,13 @@ binary fixture drifting. Production code never calls it.
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+import concurrent.futures
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import io
+import os
 import threading
 
 #: Re-fetches larger than this are refused, not parsed: a hostile or broken
@@ -138,6 +144,108 @@ def extract_text(
     except Exception as exc:  # pypdf raises a zoo of parse errors
         raise PdfUnreadable(str(exc)[:120]) from exc
     return "\n\n".join(parts), used, total
+
+
+_ORIG_EXTRACT_TEXT = extract_text
+
+#: Lazy process pool for PDF extraction: removes the single-process _PDFIUM_LOCK
+#: bottleneck across CPU cores and isolates native C/PDFium segfaults so a
+#: hostile or corrupted PDF cannot take down the server process.
+_PDF_POOL: ProcessPoolExecutor | None = None
+_PDF_POOL_LOCK = threading.Lock()
+_PDF_ATEXIT_REGISTERED = False
+_PDF_MAX_WORKERS = min(4, max(2, (os.cpu_count() or 2) // 2))
+
+
+def _extract_in_worker(
+    data: bytes, max_pages: int, char_budget: int, fast: bool
+) -> tuple[str, int, int]:
+    """Top-level picklable worker entry for ProcessPoolExecutor."""
+    _FAST[0] = bool(fast)
+    return extract_text(data, max_pages=max_pages, char_budget=char_budget)
+
+
+def _get_pdf_pool() -> ProcessPoolExecutor:
+    global _PDF_POOL, _PDF_ATEXIT_REGISTERED
+    with _PDF_POOL_LOCK:
+        if _PDF_POOL is None:
+            _PDF_POOL = ProcessPoolExecutor(max_workers=_PDF_MAX_WORKERS)
+            if not _PDF_ATEXIT_REGISTERED:
+                atexit.register(shutdown_pdf_pool)
+                _PDF_ATEXIT_REGISTERED = True
+        return _PDF_POOL
+
+
+def _reset_pdf_pool(failed_pool: ProcessPoolExecutor) -> None:
+    global _PDF_POOL
+    with _PDF_POOL_LOCK:
+        if _PDF_POOL is failed_pool:
+            _PDF_POOL = None
+    try:
+        failed_pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+
+
+def shutdown_pdf_pool(*, wait: bool = True) -> None:
+    """Tear down the shared PDF worker pool cleanly (called on process exit)."""
+    global _PDF_POOL
+    with _PDF_POOL_LOCK:
+        pool = _PDF_POOL
+        _PDF_POOL = None
+    if pool is not None:
+        try:
+            pool.shutdown(wait=wait, cancel_futures=True)
+        except Exception:
+            pass
+
+
+def extract_text_isolated(
+    data: bytes,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    char_budget: int = 0,
+    *,
+    fast: bool | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[str, int, int]:
+    """Extract PDF text inside an isolated worker process.
+
+    Crashes (BrokenProcessPool) and timeouts are converted into PdfUnreadable
+    and the broken pool is transparently replaced for subsequent calls.
+    """
+    use_fast = _FAST[0] if fast is None else bool(fast)
+    pool = _get_pdf_pool()
+    fut = pool.submit(_extract_in_worker, data, max_pages, char_budget, use_fast)
+    try:
+        return fut.result(timeout=timeout_s)
+    except BrokenProcessPool as exc:
+        _reset_pdf_pool(pool)
+        raise PdfUnreadable(f"pdf worker crashed: {exc}") from exc
+    except concurrent.futures.TimeoutError as exc:
+        fut.cancel()
+        raise PdfUnreadable("pdf extraction timed out") from exc
+
+
+async def extract_text_isolated_async(
+    data: bytes,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    char_budget: int = 0,
+    *,
+    fast: bool | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[str, int, int]:
+    """Async wrapper around the isolated PDF process pool (zero worker-thread hold)."""
+    use_fast = _FAST[0] if fast is None else bool(fast)
+    pool = _get_pdf_pool()
+    fut = pool.submit(_extract_in_worker, data, max_pages, char_budget, use_fast)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=timeout_s)
+    except BrokenProcessPool as exc:
+        _reset_pdf_pool(pool)
+        raise PdfUnreadable(f"pdf worker crashed: {exc}") from exc
+    except asyncio.TimeoutError as exc:
+        fut.cancel()
+        raise PdfUnreadable("pdf extraction timed out") from exc
 
 
 def _esc_pdf_text(s: str) -> str:

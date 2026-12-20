@@ -212,21 +212,43 @@ def _carry_query(url: str, target: str) -> str:
     return urlsplit(target)._replace(query=urlencode(q)).geturl()
 
 
-def _walk_keys(data: list) -> "list[tuple[str, object]]":
-    """(normalised key, value) for the keys of every object in the page's
-    embedded data, bounded."""
-    out, stack, seen = [], [root for _label, root in data], 0
+def _scan_paging_keys(data: list, cur_cursor: str | None) -> tuple[list[str] | None, str | None, str | None, int | None]:
+    """Single-pass streaming scan of embedded JSON data for pagination fields
+    (cursor_list, next_cursor, next_url, total_pages) using cached key
+    classification instead of materializing up to 200k uncached regex tuples."""
+    from .embedded import _norm
+
+    cursor_list: list[str] | None = None
+    next_cursor: str | None = None
+    next_url: str | None = None
+    total_pages: int | None = None
+    stack, seen = [root for _label, root in data], 0
     while stack and seen < 200_000:
         node = stack.pop()
         seen += 1
         if isinstance(node, dict):
             for k, v in node.items():
-                out.append((re.sub(r"[^a-z0-9]", "", str(k).lower()), v))
                 if isinstance(v, (dict, list)):
                     stack.append(v)
+                nk = _norm(str(k))
+                if cursor_list is None and isinstance(v, list) and v and _CURSOR_LIST.search(nk) \
+                        and all(isinstance(c, str) for c in v):
+                    cursor_list = v
+                elif next_cursor is None and isinstance(v, str) and v and v != cur_cursor \
+                        and _CURSOR_NEXT.match(nk):
+                    next_cursor = v
+                elif next_url is None and isinstance(v, str) and len(v) < 4000 \
+                        and v.startswith(("http", "/", "?")) and _NEXT_URL.match(nk):
+                    next_url = v
+                elif total_pages is None and isinstance(v, int) and not isinstance(v, bool) \
+                        and _TOTAL_PAGES.match(nk):
+                    total_pages = v
+            if cursor_list is not None and next_cursor is not None \
+                    and next_url is not None and total_pages is not None:
+                break
         elif isinstance(node, list):
             stack.extend(v for v in node[:300] if isinstance(v, (dict, list)))
-    return out
+    return cursor_list, next_cursor, next_url, total_pages
 
 
 def next_pages(html: str, url: str, *, data: list | None = None, rows_on_page: int = 0,
@@ -262,28 +284,25 @@ def next_pages(html: str, url: str, *, data: list | None = None, rows_on_page: i
             seen.add(target)
             out.append({"url": target, "how": how})
 
-    keys = _walk_keys(data) if data else []
     param = next((p for p in _CURSOR_PARAMS if p in query), "cursor")
-    for k, v in keys:
-        if _CURSOR_LIST.search(k) and isinstance(v, list) and v and all(isinstance(c, str) for c in v):
-            cur = query.get(param)
-            at = v.index(cur) if cur in v else 0
-            if at + 1 < len(v):
-                add(_with_param(url, param, v[at + 1]), f"cursor {at + 2} of {len(v)} in page data")
-            break
-    for k, v in keys:
-        if _CURSOR_NEXT.match(k) and isinstance(v, str) and v and v != query.get(param):
-            add(_with_param(url, param, v), "next cursor in page data")
-            break
+    cursor_list, next_cursor, next_url, total_pages = (
+        _scan_paging_keys(data, query.get(param)) if data else (None, None, None, None)
+    )
+    if cursor_list is not None:
+        cur = query.get(param)
+        at = cursor_list.index(cur) if cur in cursor_list else 0
+        if at + 1 < len(cursor_list):
+            add(_with_param(url, param, cursor_list[at + 1]),
+                f"cursor {at + 2} of {len(cursor_list)} in page data")
+    if next_cursor is not None:
+        add(_with_param(url, param, next_cursor), "next cursor in page data")
     for m in _LINK_NEXT.finditer(html or ""):
         h = _HREF.search(m.group(0))
         if h:
             add(html_unescape(h.group(1) or h.group(2)), "rel=next")
             break
-    for k, v in keys:
-        if _NEXT_URL.match(k) and isinstance(v, str) and v.startswith(("http", "/", "?")) and len(v) < 4000:
-            add(v, "next URL in page data")
-            break
+    if next_url is not None:
+        add(next_url, "next URL in page data")
     if html and "<a" in html:
         for m in _A_TAG.finditer(html):
             attrs, inner = m.group(1), m.group(2)
@@ -309,8 +328,6 @@ def next_pages(html: str, url: str, *, data: list | None = None, rows_on_page: i
         n = int(m.group(2) or m.group(3)) + 1
         seg = f"{m.group(1)}{n}" if m.group(1) else f"{n}{m.group(4)}"
         add(u._replace(path=u.path[:m.start()] + seg + u.path[m.end():]).geturl(), "page number in path")
-    total_pages = next((v for k, v in keys if _TOTAL_PAGES.match(k) and isinstance(v, int)
-                        and not isinstance(v, bool)), None)
     if not out and (more_expected or (total_pages or 0) > 1) \
             and not any(query.get(p) for p in _PAGE_PARAMS + _OFFSET_PARAMS):
         add(_with_param(url, "page", "2"), "guessed page parameter")

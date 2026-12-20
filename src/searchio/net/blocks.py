@@ -268,6 +268,82 @@ _WS_RE = re.compile(r"\s+")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]")
 
 
+_SKIP_OPEN = {
+    "script": re.compile(r"</script\b[^>]*>", re.I),
+    "style": re.compile(r"</style\b[^>]*>", re.I),
+    "noscript": re.compile(r"</noscript\b[^>]*>", re.I),
+}
+
+
+def _visible_text_bounded(html: str, limit: int) -> tuple[str, bool]:
+    """Fast O(prefix) visible-text extractor for classify().
+
+    Scans from the start of ``html`` using C-level ``str.find`` and stops as
+    soon as ``limit`` visible characters are collected (skipping <script>,
+    <style>, <noscript>, and <...> tags linearly with zero backtracking).
+    Returns ``(text, truncated)``. On padded challenge pages (250 KB of
+    <script> + 80 visible chars) it reaches EOF with ``truncated=False`` and
+    returns the complete visible text so all block/widget checks stay exact.
+    """
+    n_html = len(html)
+    pos = 0
+    parts: list[str] = []
+    got = 0
+    while pos < n_html:
+        lt = html.find("<", pos)
+        if lt < 0:
+            seg = html[pos:]
+            if seg:
+                clean = _WS_RE.sub(" ", _CTRL_RE.sub(" ", seg)).strip()
+                if clean:
+                    parts.append(clean)
+                    got += len(clean) + 1
+            break
+        if lt > pos:
+            seg = html[pos:lt]
+            if seg and not seg.isspace():
+                clean = _WS_RE.sub(" ", _CTRL_RE.sub(" ", seg)).strip()
+                if clean:
+                    parts.append(clean)
+                    got += len(clean) + 1
+                    if got >= limit + 16:
+                        joined = " ".join(parts)
+                        if len(joined) >= limit:
+                            return joined, True
+        # Inspect tag at lt
+        gt = html.find(">", lt + 1)
+        if gt < 0:
+            # Unclosed '<' at EOF: treat rest as text (matches _ANYTAG_RE).
+            seg = html[lt:]
+            clean = _WS_RE.sub(" ", _CTRL_RE.sub(" ", seg)).strip()
+            if clean:
+                parts.append(clean)
+            break
+        nxt_lt = html.find("<", lt + 1, gt)
+        if nxt_lt >= 0:
+            # Bare '<' before next '<' (not a tag, matches _ANYTAG_RE = <[^<>]+>).
+            seg = html[lt:nxt_lt]
+            clean = _WS_RE.sub(" ", _CTRL_RE.sub(" ", seg)).strip()
+            if clean:
+                parts.append(clean)
+                got += len(clean) + 1
+            pos = nxt_lt
+            continue
+        # Check for <script / <style / <noscript opening tags.
+        head = html[lt + 1:min(lt + 12, gt)].lower()
+        skip_tag = ""
+        for tag in ("script", "style", "noscript"):
+            if head.startswith(tag) and (len(head) == len(tag) or not (head[len(tag)].isalnum() or head[len(tag)] == "_")):
+                skip_tag = tag
+                break
+        if skip_tag:
+            m = _SKIP_OPEN[skip_tag].search(html, gt + 1)
+            pos = m.end() if m is not None else n_html
+        else:
+            pos = gt + 1
+    return " ".join(parts), False
+
+
 def visible_text(html: str) -> str:
     """Strip markup, scripts and styles; return roughly what a reader sees.
 
@@ -504,15 +580,23 @@ def classify(
             for m in _BLOCK_MARKERS_STRONG + _BLOCK_MARKERS_WEAK:
                 if m in plain_low:
                     return Verdict(False, blocked=True, vendor=vendor, reason=f"marker:{m}", text_len=len(body))
-        if body.strip():
+        if any(not ch.isspace() for ch in body[:4096]) or body.strip():
             return Verdict(True, reason="structured", text_len=len(body))
     if ctype and "html" not in ctype and "text" not in ctype:
         return Verdict(False, reason=f"not_html:{ctype.split(';')[0]}", vendor=vendor)
 
-    text = visible_text(body)
+    # Fast path for large clean HTML bodies (>32 KB with no U+FFFD mojibake):
+    # stop scanning once visible text exceeds max(1500, min_text) since every
+    # widget/marker/shell/thin check only runs below 1500 visible chars and
+    # <title> only inspects body[:8192].
+    need = max(1500, min_text)
+    if len(body) > 32768 and "\ufffd" not in body:
+        text, _trunc = _visible_text_bounded(body, need)
+    else:
+        text = visible_text(body)
     n = len(text)
-    low = text.lower()
-    blow = body.lower()
+    low = text.lower() if n < 1500 else ""
+    blow = ""
 
     # Challenge widgets are identified from markup, not visible text, because a
     # turnstile renders almost no words. But the marker alone is not enough: a
@@ -520,6 +604,7 @@ def classify(
     # unrelated script is plainly not a challenge. Require the page to also be
     # substantively empty, which every real interstitial is.
     if n < 1500:
+        blow = body.lower()
         for m in _BLOCK_MARKUP:
             if m in blow:
                 return Verdict(
@@ -544,12 +629,12 @@ def classify(
                 return Verdict(False, blocked=True, vendor=vendor, reason=f"marker:{m}", text_len=n)
         if _EDGE_REF.search(text):
             return Verdict(False, blocked=True, vendor=vendor or "akamai", reason="edge_ref", text_len=n)
-    for m in _BLOCK_MARKERS_WEAK:
-        if m in low and _challenge_dominant(text, m):
-            return Verdict(False, blocked=True, vendor=vendor, reason=f"weak:{m}", text_len=n)
-    # A soft error served as 200 (rider): "Sorry! Something went wrong" over
-    # a nearly empty page is neither a wall nor content.
     if n < 800:
+        for m in _BLOCK_MARKERS_WEAK:
+            if m in low and _challenge_dominant(text, m):
+                return Verdict(False, blocked=True, vendor=vendor, reason=f"weak:{m}", text_len=n)
+        # A soft error served as 200 (rider): "Sorry! Something went wrong" over
+        # a nearly empty page is neither a wall nor content.
         for m in _SOFT_ERROR_MARKERS:
             if m in low or m in title_low:
                 return Verdict(False, reason=f"soft_error:{m}", vendor=vendor, text_len=n)

@@ -43,14 +43,44 @@ def _vm_text(node) -> str:
     return str(node.get("content") or "").strip() if isinstance(node, dict) else ""
 
 
-def _lockup_rows(data: dict, seen: set[str], default_channel: str) -> list[str]:
+def _collect_yt_renderers(root: Any) -> dict[str, list[dict]]:
+    """Single iterative stack walk collecting all target YouTube renderer dicts
+    in one pass instead of 6 separate recursive _walk() traversals (~6x faster)."""
+    buckets: dict[str, list[dict]] = {
+        "videoRenderer": [],
+        "reelItemRenderer": [],
+        "channelMetadataRenderer": [],
+        "lockupViewModel": [],
+        "gridVideoRenderer": [],
+        "shortsLockupViewModel": [],
+    }
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            # Push in reverse order so left-to-right document order is preserved
+            items = list(node.items())
+            for k, v in items:
+                if k in buckets and isinstance(v, dict):
+                    buckets[k].append(v)
+            for _k, v in reversed(items):
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(node, list):
+            for v in reversed(node):
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+    return buckets
+
+
+def _lockup_rows(cards: list[dict], seen: set[str], default_channel: str) -> list[str]:
     """Rows for ``lockupViewModel`` cards: the layout channel tabs (and some
     result shelves) use, which carry no ``videoRenderer`` at all. Ad lockups
     have no ``lockupMetadataViewModel`` and are skipped."""
     from .providers.youtube import HOST, _walk
 
     out: list[str] = []
-    for card in _walk(data, "lockupViewModel"):
+    for card in cards:
         vid = str(card.get("contentId") or "")
         ctype = str(card.get("contentType") or "")
         meta = (card.get("metadata") or {}).get("lockupMetadataViewModel")
@@ -83,11 +113,11 @@ def _lockup_rows(data: dict, seen: set[str], default_channel: str) -> list[str]:
     return out
 
 
-def _shorts_rows(data: dict, seen: set[str]) -> list[str]:
-    from .providers.youtube import HOST, _walk
+def _shorts_rows(cards: list[dict], seen: set[str]) -> list[str]:
+    from .providers.youtube import HOST
 
     out: list[str] = []
-    for card in _walk(data, "shortsLockupViewModel"):
+    for card in cards:
         ent = str(card.get("entityId") or "")
         vid = ent.rsplit("shorts-shelf-item-", 1)[-1] if "shorts-shelf-item-" in ent else ""
         over = card.get("overlayMetadata") or {}
@@ -104,18 +134,22 @@ def youtube_list_text(html: str, url: str = "") -> str:
     """Every video a results / channel / playlist page holds, one row each:
     ``title | channel | views | age | length | watch URL``. "" when the page
     has no ``ytInitialData`` or no video in it."""
-    from .providers.youtube import _text, _videos_from_data, _walk, extract_initial_data
+    from .providers.youtube import _text, _videos_from_data, extract_initial_data
 
     data = extract_initial_data(html)
     if not data:
         return ""
+    buckets = _collect_yt_renderers(data)
     rows: list[str] = []
     seen: set[str] = set()
-    for doc in _videos_from_data(data):
+    for doc in _videos_from_data(data, video_renderers=buckets["videoRenderer"], reel_renderers=[]):
         m = doc.meta
         if m.get("shorts"):
             continue
-        seen.add(str(m.get("video_id")))
+        vid = str(m.get("video_id") or "")
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
         parts = [doc.title, m.get("channel") or "", m.get("views_raw") or "", m.get("age_text") or "",
                  "LIVE" if m.get("live") else (m.get("duration") or ""), doc.url]
         row = " | ".join(p for p in parts if p)
@@ -123,13 +157,13 @@ def youtube_list_text(html: str, url: str = "") -> str:
             row += f"\n  {m['description']}"
         rows.append(row)
     channel, about = "", ""
-    for meta in _walk(data, "channelMetadataRenderer"):
+    for meta in buckets["channelMetadataRenderer"]:
         channel = str(meta.get("title") or "")
         about = " ".join(str(meta.get("description") or "").split())[:500]
         break
-    rows += _lockup_rows(data, seen, channel)
+    rows += _lockup_rows(buckets["lockupViewModel"], seen, channel)
     # Grid cards of the older channel layout.
-    for r in _walk(data, "gridVideoRenderer"):
+    for r in buckets["gridVideoRenderer"]:
         vid = str(r.get("videoId") or "")
         title = " ".join(_text(r.get("title")).split())
         if not vid or vid in seen or not title:
@@ -138,7 +172,7 @@ def youtube_list_text(html: str, url: str = "") -> str:
         parts = [title, channel, _text(r.get("viewCountText")), _text(r.get("publishedTimeText")),
                  f"https://www.youtube.com/watch?v={vid}"]
         rows.append(" | ".join(p for p in parts if p))
-    shorts = _shorts_rows(data, seen)
+    shorts = _shorts_rows(buckets["shortsLockupViewModel"], seen)
     if not rows and not shorts:
         return ""
     q = (parse_qs(urlsplit(url).query).get("search_query") or [""])[0]
@@ -161,7 +195,7 @@ def youtube_list_text(html: str, url: str = "") -> str:
 
 _X_HOSTS = ("x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com", "mobile.x.com")
 _SCRIPT = re.compile(r"<script\b[^>]*>(.*?)</script>", re.S | re.I)
-_JS_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+_JS_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
 #: What the prose extractor leaks from X's streamed markup.
 X_SCRIPT_JUNK = re.compile(
     r"window\.__xClientTextFormatters\?\.run\([^;]*\);?"
@@ -296,6 +330,7 @@ def x_posts_text(html: str, url: str = "") -> str:
     posts: dict[str, tuple[str, int]] = {}
     order: list[str] = []
     users: dict[str, dict] = {}
+    user_sizes: dict[str, int] = {}
     for data in _x_payloads(html):
         for tw in _x_walk(data):
             got = _x_post(tw)
@@ -311,8 +346,10 @@ def x_posts_text(html: str, url: str = "") -> str:
                 posts[pid] = (block, ms)
         for u in _x_users(data):
             handle = str(u["core"]["screen_name"]).lower()
-            if len(json.dumps(u)) > len(json.dumps(users.get(handle, {}))):
+            sz = len(json.dumps(u))
+            if sz > user_sizes.get(handle, 0):
                 users[handle] = u
+                user_sizes[handle] = sz
     if not posts:
         return ""
     path = [p for p in (urlsplit(url).path or "").split("/") if p]

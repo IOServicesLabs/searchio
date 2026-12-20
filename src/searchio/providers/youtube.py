@@ -91,6 +91,9 @@ def _balanced(s: str, start: int) -> str | None:
     return None
 
 
+_JSON_DECODER = json.JSONDecoder()
+
+
 def extract_initial_data(html: str) -> dict | None:
     """The parsed ``ytInitialData`` object, or None when the page has none."""
     for marker in _MARKERS:
@@ -102,11 +105,8 @@ def extract_initial_data(html: str) -> dict | None:
             i += 1
         if i >= len(html) or html[i] != "{":
             return None
-        raw = _balanced(html, i)
-        if raw is None:
-            return None
         try:
-            data = json.loads(raw)
+            data, _ = _JSON_DECODER.raw_decode(html, i)
         except ValueError:
             return None
         return data if isinstance(data, dict) else None
@@ -197,7 +197,13 @@ def parse_videos(html: str, *, source: str = "youtube") -> list[Doc]:
     return _videos_from_data(data, source=source)
 
 
-def _videos_from_data(data: dict, *, source: str = "youtube") -> list[Doc]:
+def _videos_from_data(
+    data: dict,
+    *,
+    source: str = "youtube",
+    video_renderers: list[dict] | None = None,
+    reel_renderers: list[dict] | None = None,
+) -> list[Doc]:
     out: list[Doc] = []
     seen: set[str] = set()
 
@@ -285,9 +291,9 @@ def _videos_from_data(data: dict, *, source: str = "youtube") -> list[Doc]:
             )
         )
 
-    for renderer in _walk(data, "videoRenderer"):
+    for renderer in (video_renderers if video_renderers is not None else _walk(data, "videoRenderer")):
         add(str(renderer.get("videoId") or ""), _text(renderer.get("title")), renderer, shorts=False)
-    for renderer in _walk(data, "reelItemRenderer"):
+    for renderer in (reel_renderers if reel_renderers is not None else _walk(data, "reelItemRenderer")):
         # Shorts: vertical player, no duration or upload age on the card, but
         # the same watch URL shape. The reel card's title is "headline".
         add(str(renderer.get("videoId") or ""), _text(renderer.get("headline")), renderer, shorts=True)
@@ -318,9 +324,15 @@ class YouTube(Provider):
     primary_domain = DOMAIN
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        import asyncio
+
         await self._gate(ctx)
         res = await ctx.ladder.fetch(self.url_for(q))
-        data = extract_initial_data(res.body)
+        body = res.body or ""
+        if getattr(getattr(ctx, "settings", None), "parse_offloop", False) and len(body) >= 20_000:
+            data = await asyncio.to_thread(extract_initial_data, body)
+        else:
+            data = extract_initial_data(body)
         if data is None:
             # A 200 with no ytInitialData is not a results page: a consent
             # interstitial ("Before you continue"), a bot check, or a shape
@@ -329,9 +341,12 @@ class YouTube(Provider):
             # failure (bug 65 -- the 200-error-envelope class of bug 53).
             from ..errors import ProviderError
 
-            head = " ".join((res.body or "")[:4000].split())[:160]
+            head = " ".join(body[:4000].split())[:160]
             raise ProviderError(self.name, f"no ytInitialData on the results page (consent wall / bot check / shape change?): {head!r}")
-        docs = filter_freshness(_videos_from_data(data, source=self.name), q.freshness)
+        if getattr(getattr(ctx, "settings", None), "parse_offloop", False) and len(body) >= 20_000:
+            docs = await asyncio.to_thread(lambda: filter_freshness(_videos_from_data(data, source=self.name), q.freshness))
+        else:
+            docs = filter_freshness(_videos_from_data(data, source=self.name), q.freshness)
         for d in docs:
             d.fetched_via = res.via
             d.meta["tier"] = res.tier
@@ -364,6 +379,5 @@ class YouTube(Provider):
             info = await robots.check(url)
             if not robots.permits(info):
                 raise ProviderError(self.name, "disallowed_by_robots")
-        limiter = getattr(ctx.ladder, "limiter", None)
-        if limiter is not None:
-            await limiter.acquire(DOMAIN)
+        # Pacing is enforced by ctx.ladder.fetch() below; acquiring here too
+        # burned 2 rate-limit tokens per search.

@@ -78,10 +78,15 @@ RUN --mount=type=secret,id=swarm_token,required=false \
 # ── Stage 1: Rust engine sidecar ─────────────────────────────────────────────
 FROM rust:1-bookworm AS engine
 ARG ENGINE_REF
+# BoringSSL Chrome JA4/H2 impersonation (#217, engine_tls_impersonate=True)
+# requires the `impersonate` Cargo feature; building without it silently falls
+# back to rustls fingerprints in Docker.
+ARG ENGINE_FEATURES=impersonate
 RUN --mount=type=secret,id=engine_token,required=false \
     set -eu; \
     apt-get update; \
-    apt-get install -y --no-install-recommends git ca-certificates; \
+    apt-get install -y --no-install-recommends \
+      git ca-certificates cmake clang libclang-dev perl pkg-config; \
     rm -rf /var/lib/apt/lists/*; \
     if [ -s /run/secrets/engine_token ]; then \
       auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(cat /run/secrets/engine_token)" | base64 -w0)"; \
@@ -93,7 +98,11 @@ RUN --mount=type=secret,id=engine_token,required=false \
         https://github.com/IOServicesLabs/searchio-engine /engine; \
     fi
 WORKDIR /engine
-RUN cargo build --release --bin se-serve
+RUN if [ -n "${ENGINE_FEATURES}" ]; then \
+      cargo build --release --features "${ENGINE_FEATURES}" --bin se-serve; \
+    else \
+      cargo build --release --bin se-serve; \
+    fi
 
 # ── Stage 2: runtime ─────────────────────────────────────────────────────────
 FROM python:${PYTHON_VERSION}-bookworm

@@ -684,29 +684,41 @@ function PROBE() {
   // Cheap page signature: where it is, whether it finished loading, and a
   // hash of what it shows (shadow roots, same-origin frames and typed-in
   // values counted, so a form that only clears itself still registers).
-  // Also two signs that the page has not answered a submit yet: something
-  // is aria-busy, or the pressed control (marked by the submit script) is
-  // switched off.
+  // Uses O(1) getElementsByTagName('*').length + targeted selectors instead
+  // of iterating every node via querySelectorAll('*') on 10k-node SPAs.
   let n = 0, tl = 0, vl = 0, fr = '', busy = 0, off = false;
   const stack = [document];
   while (stack.length) {
     const r = stack.pop();
     let all;
-    try { all = r.querySelectorAll('*'); } catch (e) { continue; }
-    n += all.length;
-    for (const e of all) {
-      const tag = e.localName;
-      if (e.hasAttribute('aria-busy') && e.getAttribute('aria-busy') === 'true') busy++;
-      if (e.hasAttribute('data-sio-go') && (e.disabled || e.getAttribute('aria-disabled') === 'true')) off = true;
-      if (e.shadowRoot) { stack.push(e.shadowRoot); tl += (e.shadowRoot.textContent || '').length; }
-      if (tag === 'input' || tag === 'textarea') {
+    try { all = r.getElementsByTagName ? r.getElementsByTagName('*') : r.querySelectorAll('*'); }
+    catch (e) { continue; }
+    const count = all.length;
+    n += count;
+    try { busy += r.querySelectorAll('[aria-busy="true"]').length; } catch (e) {}
+    try {
+      for (const e of r.querySelectorAll('[data-sio-go]')) {
+        if (e.disabled || e.getAttribute('aria-disabled') === 'true') { off = true; break; }
+      }
+    } catch (e) {}
+    try {
+      for (const e of r.querySelectorAll('input,textarea')) {
         if (e.type !== 'hidden' && e.type !== 'password') vl += (e.value || '').length;
-      } else if (tag === 'iframe') {
+      }
+    } catch (e) {}
+    try {
+      for (const e of r.querySelectorAll('iframe')) {
         try {
           const d = e.contentDocument;
           if (d && d.body) { stack.push(d); tl += d.body.innerText.length; fr += d.readyState[0] + d.URL.length; }
         } catch (x) {}
       }
+    } catch (e) {}
+    // Check shadow roots (fast on ordinary/form pages; cap scan on huge DOMs).
+    const scanMax = Math.min(count, 2500);
+    for (let i = 0; i < scanMax; i++) {
+      const sr = all[i].shadowRoot;
+      if (sr) { stack.push(sr); tl += (sr.textContent || '').length; }
     }
   }
   const t = document.body ? document.body.innerText : '';
@@ -1797,6 +1809,7 @@ class _Tab:
     flagged: str = ""        # a bot verdict waiting for the page read to confirm it
     hi_f: int = 0            # ref high-water marks, so refs never repeat on a tab
     hi_s: int = 0
+    owner: str = ""          # optional tenant/session owner for multi-tenant tab isolation
     #: Secret values typed on this tab. Kept (in memory only, out of repr)
     #: for the tab's life: a later page may show one back, and a later
     #: call's result must not carry it.
@@ -1821,7 +1834,7 @@ class FormManager:
                  allow_domains: list[str] | None = None, idle_s: float = 600.0,
                  clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 keepalive_s: float = 20.0) -> None:
+                 keepalive_s: float = 20.0, screenshot_dir: str = "") -> None:
         m = (mode or "fast").strip().lower()
         if m not in _MODES:
             raise ValueError(f"mode must be fast or human, got {mode!r}")
@@ -1833,6 +1846,7 @@ class FormManager:
         self._idle_s = float(idle_s)
         self._clock = clock
         self._sleep = sleep
+        self._screenshot_dir = str(screenshot_dir or "").strip()
         #: Seconds between keepalive rounds; 0 turns the task off.
         self._keepalive_s = float(keepalive_s)
         self._keeper: asyncio.Task | None = None
@@ -1846,7 +1860,7 @@ class FormManager:
     # -- public API -----------------------------------------------------------
 
     async def inspect(self, url: str = "", *, tab: str = "", warm: bool = False,
-                      form: int | str | None = None) -> dict:
+                      form: int | str | None = None, owner: str = "") -> dict:
         """List the forms on a page and every field a person could fill in.
 
         Returns ``{"ok", "tab", "url", "title", "forms": [{"form", "id"?,
@@ -1855,12 +1869,12 @@ class FormManager:
         "truncated"?, "note"?}``. ``form`` (an index, an id or a name)
         returns only that form.
         """
-        return await self._guard(self._inspect(url, tab, warm, form))
+        return await self._guard(self._inspect(url, tab, warm, form, owner=owner))
 
     async def fill(self, fields: Any, *, url: str = "", tab: str = "",
                    form: int | str | None = None, submit: bool = False, submit_ref: str = "",
                    mode: str = "", warm: bool = False, wait_ms: int = 5000,
-                   expect: dict | None = None, screenshot: str = "") -> dict:
+                   expect: dict | None = None, screenshot: str = "", owner: str = "") -> dict:
         """Set many fields in one call, and submit only when asked.
 
         ``fields`` maps a key to a value, or is a list of
@@ -1877,12 +1891,13 @@ class FormManager:
         waited for, which is what a page that answers late needs.
         """
         return await self._guard(self._fill(
-            fields, url, tab, form, submit, submit_ref, mode, warm, wait_ms, expect, screenshot))
+            fields, url, tab, form, submit, submit_ref, mode, warm, wait_ms, expect, screenshot,
+            owner=owner))
 
     async def fill_many(self, url: str, records: list, *, form: int | str | None = None,
                         submit: bool = True, mode: str = "", warm: bool = False,
                         wait_ms: int = 5000, expect: dict | None = None,
-                        stop_on_error: bool = True, limit: int = 50) -> dict:
+                        stop_on_error: bool = True, limit: int = 50, owner: str = "") -> dict:
         """Data entry: one submission of the form at ``url`` per record.
 
         Returns ``{"ok", "total", "submitted", "failed", "rows": [{"index",
@@ -1890,17 +1905,22 @@ class FormManager:
         The tab is opened and closed inside the call.
         """
         return await self._guard(self._fill_many(
-            url, records, form, submit, mode, warm, wait_ms, expect, stop_on_error, limit))
+            url, records, form, submit, mode, warm, wait_ms, expect, stop_on_error, limit,
+            owner=owner))
 
-    async def close_tab(self, tab: str) -> dict:
+    async def close_tab(self, tab: str, *, owner: str = "") -> dict:
         """Close one form tab and hand back its warm session, if it had one."""
-        return await self._guard(self._close_tab(tab))
+        return await self._guard(self._close_tab(tab, owner=owner))
 
     async def close(self) -> None:
         """Close every open tab and release every lease. Never raises."""
         keeper, self._keeper = self._keeper, None
         if keeper is not None and keeper is not asyncio.current_task():
             keeper.cancel()
+            try:
+                await keeper
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         for rec in list(self._tabs.values()):
             try:
                 await self._close(rec)
@@ -1996,12 +2016,13 @@ class FormManager:
                 log.debug("forms: closing idle tab %s", rec.id)
                 await self._close(rec)
 
-    async def _make_room(self) -> None:
+    async def _make_room(self) -> bool:
         while len(self._tabs) >= MAX_TABS:
             idle = [r for r in self._tabs.values() if not r.lock.locked()]
             if not idle:
-                return
+                return False
             await self._close(min(idle, key=lambda r: r.last_used))
+        return True
 
     def _ensure_keeper(self) -> None:
         if self._keepalive_s <= 0 or (self._keeper is not None and not self._keeper.done()):
@@ -2036,10 +2057,10 @@ class FormManager:
         except Exception as exc:  # noqa: BLE001 -- a keepalive never takes anything down
             log.debug("forms: keepalive stopped: %s", type(exc).__name__)
 
-    async def _close_tab(self, tab: str) -> dict:
+    async def _close_tab(self, tab: str, *, owner: str = "") -> dict:
         await self._reap()
         rec = self._tabs.get((tab or "").strip())
-        if rec is None:
+        if rec is None or (rec.owner and owner != rec.owner):
             return _err(f"unknown tab {_s(tab, 40)!r}: it is closed already")
         async with rec.lock:
             await self._close(rec)
@@ -2071,7 +2092,7 @@ class FormManager:
         res, err = await self._eval(rec, _script("probe", {}, _JS_PROBE, lib=False, probe=True))
         return None if err else _clean_probe(res)
 
-    async def _enter(self, url: str, tab: str, warm: bool) -> tuple[_Tab | None, dict]:
+    async def _enter(self, url: str, tab: str, warm: bool, *, owner: str = "") -> tuple[_Tab | None, dict]:
         """The tab a call works on: ``(tab, meta)``, or ``(None, error)``.
 
         Nothing is navigated here; a new tab only exists as a record until
@@ -2087,7 +2108,7 @@ class FormManager:
         meta: dict[str, Any] = {}
         if tab:
             rec = self._tabs.get(tab)
-            if rec is None:
+            if rec is None or (rec.owner and owner != rec.owner):
                 return None, _err(f"unknown tab {_s(tab, 40)!r}: it was closed or it expired; "
                                   "pass url to open the page again")
             rec.last_used = self._clock()
@@ -2106,20 +2127,28 @@ class FormManager:
         try:
             client = lease.client if lease is not None else await self._base_client()
             kind = await client.backend_kind()
+            if kind != "patchright":
+                await self._release(lease, "pass" if kind else "error")
+                return None, _err(
+                    "form tools need the patchright browser backend "
+                    f"(this one is {kind or 'not answering'}): the engine has no input path")
+            if not await self._make_room():
+                await self._release(lease, "pass")
+                return None, _err(
+                    f"all {MAX_TABS} browser tabs are busy; close an idle tab or retry shortly")
         except asyncio.CancelledError:
+            if lease is not None:
+                try:
+                    await asyncio.shield(self._release(lease, "error"))
+                except Exception:  # noqa: BLE001
+                    pass
             raise
         except Exception as exc:  # noqa: BLE001
             await self._release(lease, "error")
             return None, _err(f"browser unavailable: {type(exc).__name__}: {_s(exc, 200)}")
-        if kind != "patchright":
-            await self._release(lease, "pass" if kind else "error")
-            return None, _err(
-                "form tools need the patchright browser backend "
-                f"(this one is {kind or 'not answering'}): the engine has no input path")
-        await self._make_room()
         now = self._clock()
         rec = _Tab(id="form-" + secrets.token_hex(5), client=client, lease=lease,
-                   last_used=now, touched=now)
+                   last_used=now, touched=now, owner=owner)
         self._tabs[rec.id] = rec
         self._ensure_keeper()
         log.debug("forms: opened tab %s (warm=%s)", rec.id, lease is not None)
@@ -2250,12 +2279,12 @@ class FormManager:
 
     # -- inspect --------------------------------------------------------------
 
-    async def _inspect(self, url: str, tab: str, warm: bool, form: Any) -> dict:
+    async def _inspect(self, url: str, tab: str, warm: bool, form: Any, *, owner: str = "") -> dict:
         url, tab = (url or "").strip(), (tab or "").strip()
         sel, bad = _form_arg(form)
         if bad:
             return _err(bad)
-        rec, meta = await self._enter(url, tab, warm)
+        rec, meta = await self._enter(url, tab, warm, owner=owner)
         if rec is None:
             return meta
         async with rec.lock:
@@ -2298,7 +2327,8 @@ class FormManager:
         return m, ""
 
     async def _fill(self, fields: Any, url: str, tab: str, form: Any, submit: bool, submit_ref: str,
-                    mode: str, warm: bool, wait_ms: int, expect: Any, screenshot: str) -> dict:
+                    mode: str, warm: bool, wait_ms: int, expect: Any, screenshot: str,
+                    *, owner: str = "") -> dict:
         url, tab = (url or "").strip(), (tab or "").strip()
         data, bad = normalize_fields(fields)
         if bad:
@@ -2309,7 +2339,7 @@ class FormManager:
         sel, bad = _form_arg(form)
         if bad:
             return _err(bad)
-        rec, meta = await self._enter(url, tab, warm)
+        rec, meta = await self._enter(url, tab, warm, owner=owner)
         if rec is None:
             return meta
         async with rec.lock:
@@ -2698,18 +2728,33 @@ class FormManager:
         return None
 
     async def _shoot(self, rec: _Tab, path: str) -> tuple[str, str]:
-        if not path.lower().endswith(_SHOT_EXT):
+        if "\x00" in path or not path.lower().endswith(_SHOT_EXT):
             return "", "the path must end in .png, .jpg or .jpeg"
-        reply = await self._call(rec, "screenshot", {"tab_id": rec.id, "path": path, "full_page": True},
+        parts = path.replace("\\", "/").split("/")
+        if ".." in parts:
+            return "", "screenshot path must not contain '..'"
+        target = path
+        root = self._screenshot_dir
+        if root:
+            from pathlib import Path
+            base = Path(root).expanduser().resolve()
+            cand = (base / path).resolve() if not Path(path).is_absolute() else Path(path).resolve()
+            try:
+                cand.relative_to(base)
+            except ValueError:
+                return "", "screenshot path must stay inside forms_screenshot_dir"
+            target = str(cand)
+        reply = await self._call(rec, "screenshot", {"tab_id": rec.id, "path": target, "full_page": True},
                                  timeout=60.0)
         if reply.get("ok") is False:
             return "", _s(reply.get("error"), 200) or "the browser could not take it"
-        return _s(reply.get("path"), 500) or path, ""
+        return _s(reply.get("path"), 500) or target, ""
 
     # -- fill_many ------------------------------------------------------------
 
     async def _fill_many(self, url: str, records: Any, form: Any, submit: bool, mode: str,
-                         warm: bool, wait_ms: int, expect: Any, stop_on_error: bool, limit: int) -> dict:
+                         warm: bool, wait_ms: int, expect: Any, stop_on_error: bool, limit: int,
+                         *, owner: str = "") -> dict:
         started = self._clock()
         url = (url or "").strip()
 
@@ -2737,7 +2782,7 @@ class FormManager:
         cap = _int(limit, 50, 1, MAX_RECORDS)
         todo = list(records[:cap])
 
-        rec, meta = await self._enter(url, "", warm)
+        rec, meta = await self._enter(url, "", warm, owner=owner)
         if rec is None:
             return done(meta, [], total)
         rows: list[dict] = []

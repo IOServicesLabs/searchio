@@ -14,6 +14,7 @@ disagree with it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -56,10 +57,9 @@ def tool_defs() -> list[dict]:
     from ..config import get_settings
 
     # read_paging adds two optional inputs to read_page; off, the schema is
-    # byte-identical to what it always was.
-    _PAGING_PROPS.clear()
-    if getattr(get_settings(), "read_paging", False):
-        _PAGING_PROPS.update(_PAGING_SCHEMA)
+    # byte-identical to what it always was (computed locally, never mutating a
+    # module global across concurrent calls).
+    paging_props = dict(_PAGING_SCHEMA) if getattr(get_settings(), "read_paging", False) else {}
     return [
         {
             "name": "web_search",
@@ -136,7 +136,7 @@ def tool_defs() -> list[dict]:
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Absolute http(s) URL."},
-                    **_PAGING_PROPS,
+                    **paging_props,
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -424,15 +424,23 @@ class ToolBridge:
             via = read_doc.fetched_via or "engine read"
             links = list(read_doc.meta.get("links") or [])
         else:
-            text = to_markdown(res.body, url)
+            cut = int(getattr(s, "read_offloop_bytes", 32768) or 0)
+            body = res.body or ""
+            if cut > 0 and len(body) >= cut:
+                text = await asyncio.to_thread(to_markdown, body, url)
+            else:
+                text = to_markdown(body, url)
             via = f"{res.via} (tier {res.tier})"
             if res.rendered:
                 via += ", full-browser render"
             if want_links:
                 from ..paging import page_links
 
-                links = page_links(res.body or "", res.final_url or url,
-                                   int(getattr(s, "read_links_max", 40) or 0))
+                max_links = int(getattr(s, "read_links_max", 40) or 0)
+                if cut > 0 and len(body) >= cut:
+                    links = await asyncio.to_thread(page_links, body, res.final_url or url, max_links)
+                else:
+                    links = page_links(body, res.final_url or url, max_links)
         doc = self.seen_docs.get(url) or Doc(url=url, source="read_page")
         doc.text = text
         self.seen_docs[url] = doc

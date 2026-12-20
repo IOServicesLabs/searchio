@@ -34,11 +34,12 @@ log = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
-    key      TEXT PRIMARY KEY,
-    url      TEXT NOT NULL,
-    payload  TEXT NOT NULL,
-    tier     INTEGER NOT NULL DEFAULT 0,
-    created  REAL NOT NULL
+    key        TEXT PRIMARY KEY,
+    url        TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    tier       INTEGER NOT NULL DEFAULT 0,
+    created    REAL NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_created ON entries(created);
 """
@@ -66,6 +67,7 @@ class Cache:
         #: > 0: past this many MiB of payload, the oldest rows are evicted.
         self.max_bytes = max(0, int(max_mb)) * 1024 * 1024
         self._puts = 0
+        self._pending: dict[str, tuple[Any, float]] = {}
         self._zc = self._zd = None
         if compress:
             try:
@@ -87,6 +89,10 @@ class Cache:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 db = connect_locked(str(path))  # serialized across threads (bug 154)
                 db.executescript(_SCHEMA)
+                try:
+                    db.execute("ALTER TABLE entries ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0")
+                except sqlite3.OperationalError:
+                    pass  # column already exists
                 # WAL keeps a reader (the server) from blocking a writer (a
                 # CLI run) against the same file.
                 db.execute("PRAGMA journal_mode=WAL")
@@ -108,11 +114,32 @@ class Cache:
     def get(self, url: str, variant: str = "", stale_for: float = 0.0) -> Any | None:
         """The cached value, or None. ``stale_for`` > 0 also accepts an entry
         up to that many seconds past its TTL (stale-while-revalidate)."""
+        res = self.get_with_age(url, variant=variant, max_age=self.ttl_s + max(stale_for, 0.0))
+        return res[0] if res is not None else None
+
+    def stage_pending(self, url: str, value: Any, variant: str = "") -> None:
+        """Record a write-behind entry in memory before the worker thread
+        commits it so immediate read-your-own-writes lookups never miss."""
+        k = _key(url, variant)
+        if len(self._pending) >= 256 and k not in self._pending:
+            self._pending.pop(next(iter(self._pending)))
+        self._pending[k] = (value, time.time())
+
+    def get_with_age(self, url: str, variant: str = "", *, max_age: float | None = None) -> tuple[Any, float] | None:
+        """Single-query lookup returning ``(value, age_s)`` or None, avoiding
+        repeat SQLite reads for fresh / SWR / revalidate checks on one fetch."""
+        k = _key(url, variant)
+        pend = self._pending.get(k)
+        if pend is not None:
+            val, created = pend
+            age = max(0.0, time.time() - created)
+            if max_age is None or age <= max_age:
+                return val, age
         if not self._db:
             return None
         try:
             row = self._db.execute(
-                "SELECT payload, created FROM entries WHERE key = ?", (_key(url, variant),)
+                "SELECT payload, created FROM entries WHERE key = ?", (k,)
             ).fetchone()
         except sqlite3.Error as exc:
             self._fail(exc, "read served as a miss")
@@ -120,10 +147,11 @@ class Cache:
         if not row:
             return None
         payload, created = row
-        if time.time() - created > self.ttl_s + max(stale_for, 0.0):
+        age = max(0.0, time.time() - created)
+        if max_age is not None and age > max_age:
             return None
         try:
-            return json.loads(self._decode(payload))
+            return json.loads(self._decode(payload)), age
         except (json.JSONDecodeError, TypeError, ValueError):
             return None
 
@@ -156,46 +184,55 @@ class Cache:
             return 0
         try:
             (total,) = self._db.execute(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM entries").fetchone()
+                "SELECT COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE LENGTH(payload) END), 0) "
+                "FROM entries"
+            ).fetchone()
             if total <= self.max_bytes:
                 return 0
             # Evict to 90 % so one put past the line is not an evict per put.
             target = int(self.max_bytes * 0.9)
-            dropped = 0
             rows = self._db.execute(
-                "SELECT key, LENGTH(payload) FROM entries ORDER BY created ASC").fetchall()
+                "SELECT key, CASE WHEN size_bytes > 0 THEN size_bytes ELSE LENGTH(payload) END "
+                "FROM entries ORDER BY created ASC"
+            ).fetchall()
+            to_drop: list[str] = []
             for key, size in rows:
                 if total <= target:
                     break
-                self._db.execute("DELETE FROM entries WHERE key = ?", (key,))
+                to_drop.append(key)
                 total -= int(size or 0)
-                dropped += 1
-            self._db.commit()
-            return dropped
+            if to_drop:
+                with self._db.transaction():
+                    for i in range(0, len(to_drop), 100):
+                        chunk = to_drop[i:i + 100]
+                        placeholders = ",".join("?" * len(chunk))
+                        self._db.execute(f"DELETE FROM entries WHERE key IN ({placeholders})", tuple(chunk))
+            return len(to_drop)
         except sqlite3.Error as exc:
             self._fail(exc, "evict skipped")
             return 0
 
     def put(self, url: str, value: Any, variant: str = "", tier: int = 0) -> None:
+        k = _key(url, variant)
         if not self._db:
+            self._pending.pop(k, None)
             return
         try:
-            self._db.execute(
-                "INSERT OR REPLACE INTO entries (key, url, payload, tier, created) "
-                "VALUES (?,?,?,?,?)",
-                (_key(url, variant), url, self._encode(json.dumps(value, default=str)),
-                 tier, time.time()),
-            )
-            self._db.commit()
+            encoded = self._encode(json.dumps(value, default=str))
+            sz = len(encoded) if isinstance(encoded, (bytes, bytearray, memoryview)) else len(encoded.encode("utf-8"))
+            with self._db.transaction():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO entries (key, url, payload, tier, created, size_bytes) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (k, url, encoded, tier, time.time(), sz),
+                )
+            self._pending.pop(k, None)
             self._puts += 1
             if self.max_bytes and self._puts % 64 == 0:
                 self._evict()
         except sqlite3.Error as exc:
+            self._pending.pop(k, None)
             self._fail(exc, "write dropped")
-            try:
-                self._db.rollback()
-            except sqlite3.Error:
-                pass
 
     def purge_expired(self) -> int:
         if not self._db:

@@ -111,6 +111,7 @@ headless window reads as bot traffic.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -440,7 +441,7 @@ def parse_listings_payload(
             break
         start = i + len(_PAYLOAD_OPEN)
         try:
-            obj, _ = dec.raw_decode(html[i:])
+            obj, _ = dec.raw_decode(html, i)
         except json.JSONDecodeError:
             continue
         search = obj.get("marketplace_search")
@@ -570,14 +571,14 @@ class FacebookMarketplace(Provider):
             for i, it in enumerate(items)
         ]
 
-    async def find_items(self, q: Query, ctx: ProviderContext) -> list[Item]:
+    async def find_items(self, q: Query, ctx: ProviderContext, *, city: str | None = None) -> list[Item]:
         sc = getattr(ctx.ladder, "sidecar", None)
         if sc is None or not getattr(sc, "available", False):
             raise ProviderError(self.name, "sidecar unavailable: Marketplace is browser-only")
 
         self._prefer_headed(ctx)
-        city = self._city(ctx)
-        url = self.url_for(q, city)
+        use_city = (city or getattr(ctx.settings, "facebook_city", "") or "") if city is not None else self._city(ctx)
+        url = self.url_for(q, use_city)
         await self._gate(ctx, url)
         await self._ensure_session(sc, ctx)
 
@@ -669,7 +670,11 @@ class FacebookMarketplace(Provider):
 
     async def _load_now(self, sc, tab: str, url: str, *, want: int) -> tuple[list[Item], dict]:
         res = await sc.goto(url, tab_id=tab)
-        await self._scroll(sc, tab, want=want)
+        # Anonymous Marketplace feeds are server-capped to the initial Relay
+        # payload (scrolling yields zero new items and triggers the login wall),
+        # so only scroll when an authenticated session is active.
+        if self._session_active():
+            await self._scroll(sc, tab, want=want)
         html = await sc.read_html(tab_id=tab)
         # The payload parse works on the raw streamed document (anonymous
         # feeds ship complete in it) and survives the scroll-time unmount;
@@ -756,7 +761,11 @@ class FacebookMarketplace(Provider):
             # restore (bug 162) -- are in.
             self._reset_open.clear()
             try:
-                await self._loads_idle.wait()
+                try:
+                    await asyncio.wait_for(self._loads_idle.wait(), timeout=60.0)
+                except asyncio.TimeoutError:
+                    self.search_gate = "reset_failed"
+                    return [], "reset_failed"
                 return await self._retry_anonymous_locked(sc, url, want=want)
             finally:
                 self._reset_open.set()

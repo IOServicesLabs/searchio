@@ -15,12 +15,17 @@ a hang.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import hmac
 import json
+import logging
+import secrets
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Request, FastAPI, HTTPException, Query as QueryParam
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from .config import get_settings
@@ -28,6 +33,9 @@ from .engine import Engine
 from .errors import Blocked, ConfigError, SearchioError, TargetRefused, TranscriptError
 
 _engine: Engine | None = None
+_http_log = logging.getLogger("searchio.http")
+_REQ_ID: contextvars.ContextVar[str] = contextvars.ContextVar("searchio_request_id", default="")
+_PUBLIC_HEALTH_PATHS = frozenset({"/healthz", "/readyz"})
 
 
 @asynccontextmanager
@@ -52,10 +60,90 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="searchio",
-    version="0.3.0",
+    version="0.4.0",
     description="LLM-assisted search over a blocking-resistant acquisition ladder.",
     lifespan=lifespan,
 )
+
+
+def _active_settings():
+    s = getattr(_engine, "s", None)
+    return s if s is not None else get_settings()
+
+
+class _EnterpriseASGIMiddleware:
+    """Pure ASGI middleware (zero BaseHTTPMiddleware body/disconnect buffering):
+    propagates X-Request-Id, enforces optional server_api_key auth on non-health
+    routes, and emits optional structured JSON request/latency logs."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = scope.get("headers") or ()
+        hdrs: dict[bytes, str] = {}
+        for k, v in raw_headers:
+            kl = k.lower()
+            if kl in (b"x-request-id", b"authorization", b"x-api-key"):
+                hdrs[kl] = v.decode("latin-1", errors="ignore").strip()
+
+        req_id = hdrs.get(b"x-request-id", "")[:64] or secrets.token_hex(8)
+        tok = _REQ_ID.set(req_id)
+        t0 = time.monotonic()
+        s = _active_settings()
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        status_code = 500
+
+        try:
+            api_key = str(getattr(s, "server_api_key", "") or "").strip()
+            if api_key and path not in _PUBLIC_HEALTH_PATHS:
+                auth = hdrs.get(b"authorization", "")
+                presented = auth[7:].strip() if auth.lower().startswith("bearer ") else hdrs.get(b"x-api-key", "")
+                if not presented or not hmac.compare_digest(presented, api_key):
+                    resp = JSONResponse(
+                        status_code=401,
+                        content={"detail": "unauthorized", "request_id": req_id},
+                        headers={"WWW-Authenticate": "Bearer", "X-Request-Id": req_id},
+                    )
+                    status_code = 401
+                    await resp(scope, receive, send)
+                    return
+
+            async def send_with_req_id(message):
+                nonlocal status_code
+                if message.get("type") == "http.response.start":
+                    status_code = int(message.get("status", 200))
+                    headers = list(message.get("headers") or ())
+                    headers.append((b"x-request-id", req_id.encode("latin-1")))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self.app(scope, receive, send_with_req_id)
+        finally:
+            if getattr(s, "server_json_logs", False):
+                elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                _http_log.info(
+                    json.dumps(
+                        {
+                            "event": "http_request",
+                            "request_id": req_id,
+                            "method": method,
+                            "path": path,
+                            "status": status_code,
+                            "elapsed_ms": elapsed_ms,
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+            _REQ_ID.reset(tok)
+
+
+app.add_middleware(_EnterpriseASGIMiddleware)
 
 
 def _http_error(exc: Exception) -> HTTPException:
@@ -93,7 +181,23 @@ class ResearchRequest(BaseModel):
 
 @app.get("/healthz")
 async def healthz() -> dict:
+    """Liveness probe: fast check that the process and event loop are alive."""
     return {"ok": True, "service": "searchio"}
+
+
+@app.get("/readyz")
+async def readyz() -> dict:
+    """Readiness probe: 200 when the Engine and Ladder are initialized and open."""
+    if _engine is None or getattr(getattr(_engine, "ladder", None), "_closed", True):
+        raise HTTPException(503, {"ok": False, "ready": False, "detail": "engine not ready"})
+    wp = getattr(_engine.ladder, "warmpool", None)
+    return {
+        "ok": True,
+        "ready": True,
+        "service": "searchio",
+        "state_backend": str(getattr(_engine.s, "state_backend", "sqlite")),
+        "warm_pool_enabled": bool(wp is not None and getattr(wp, "enabled", False)),
+    }
 
 
 @app.get("/search")
@@ -192,11 +296,12 @@ async def marketplace(
     city: str = QueryParam("", max_length=100,
                            description="Marketplace city slug, e.g. nyc. "
                                        "Without one, results follow the exit IP."),
+    request: Request = None,
 ) -> dict:
     """Facebook Marketplace classifieds. Browser-backed: expect ~15-30s."""
     eng = engine()
     try:
-        found = await eng.find_local_items(q, city=city, k=k)
+        found = await _run_cancellable(request, eng.find_local_items(q, city=city, k=k))
     except (SearchioError, ValidationError) as exc:
         raise _http_error(exc) from exc
     if not found:
@@ -222,6 +327,19 @@ async def _until_disconnect(request: Request, task: asyncio.Task) -> None:
             task.cancel()
             return
         await asyncio.sleep(0.25)
+
+
+async def _run_cancellable(request: Request | None, coro):
+    """Run ``coro`` and cancel it promptly if the HTTP client disconnects."""
+    task = asyncio.ensure_future(coro)
+    watcher = asyncio.ensure_future(_until_disconnect(request, task)) if request is not None else None
+    try:
+        return await task
+    except asyncio.CancelledError:
+        raise HTTPException(status_code=499, detail="client disconnected") from None
+    finally:
+        if watcher is not None:
+            watcher.cancel()
 
 
 @app.get("/read")
@@ -253,6 +371,15 @@ async def read(url: str = QueryParam(..., max_length=4096,
 
     from .extract import title_of, to_markdown
 
+    cut = int(getattr(getattr(eng, "s", None), "read_offloop_bytes", 32768) or 0)
+    if cut > 0 and len(res.body) >= cut:
+        title, text = await asyncio.to_thread(
+            lambda: (title_of(res.body), to_markdown(res.body, url))
+        )
+    else:
+        title = title_of(res.body)
+        text = to_markdown(res.body, url)
+
     return {
         "url": res.final_url or url,
         "status": res.status,
@@ -260,8 +387,8 @@ async def read(url: str = QueryParam(..., max_length=4096,
         "via": res.via,
         "elapsed_ms": res.elapsed_ms,
         "escalations": res.escalations,
-        "title": title_of(res.body),
-        "text": to_markdown(res.body, url),
+        "title": title,
+        "text": text,
     }
 
 
@@ -334,7 +461,7 @@ class DeepSearchRequest(BaseModel):
 
 
 @app.post("/deep")
-async def deep(req: DeepSearchRequest) -> dict:
+async def deep(req: DeepSearchRequest, request: Request = None) -> dict:
     """Deep search: page a listing search, verify its filters against the
     page's own state, open the top rows' pages, return the rows ranked.
 
@@ -345,10 +472,13 @@ async def deep(req: DeepSearchRequest) -> dict:
         raise HTTPException(422, "give a url, or a site and a query")
     eng = engine()
     try:
-        res = await eng.deep_search(
-            req.url.strip(), site=req.site.strip(), query=req.query,
-            max_pages=req.max_pages, max_rows=req.max_rows, detail=req.detail,
-            sort=req.sort, render=req.render)
+        res = await _run_cancellable(
+            request,
+            eng.deep_search(
+                req.url.strip(), site=req.site.strip(), query=req.query,
+                max_pages=req.max_pages, max_rows=req.max_rows, detail=req.detail,
+                sort=req.sort, render=req.render),
+        )
     except (SearchioError, ValidationError) as exc:
         raise _http_error(exc) from exc
     if req.compact:
@@ -393,23 +523,45 @@ async def research(req: ResearchRequest, request: Request) -> dict:
 SSE_KEEPALIVE_S = 15.0
 
 
+#: Bound SSE progress queue so a stalled consumer cannot OOM the server.
+SSE_QUEUE_MAX = 256
+
+
 @app.post("/research/stream")
 async def research_stream(req: ResearchRequest) -> StreamingResponse:
     """Run the swarm, streaming progress as Server-Sent Events."""
     eng = engine()
-    queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+    queue: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue(maxsize=SSE_QUEUE_MAX)
 
     async def progress(event: str, data: dict) -> None:
-        await queue.put((event, data))
+        # Drop oldest non-terminal progress event if consumer falls behind
+        # rather than growing memory unboundedly or blocking the swarm.
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait((event, data))
+        except asyncio.QueueFull:
+            pass
+
+    async def _put_terminal(item: tuple[str, Any] | None) -> None:
+        while queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        await queue.put(item)
 
     async def drive() -> None:
         try:
             result = await eng.research(req.question, progress=progress)
-            await queue.put(("result", json.loads(result.model_dump_json())))
+            await _put_terminal(("result", json.loads(result.model_dump_json())))
         except Exception as exc:
-            await queue.put(("error", {"error": f"{type(exc).__name__}: {exc}"}))
+            await _put_terminal(("error", {"error": f"{type(exc).__name__}: {exc}"}))
         finally:
-            await queue.put(None)
+            await _put_terminal(None)
 
     async def stream():
         task = asyncio.create_task(drive())
@@ -478,6 +630,7 @@ async def pool_warm(
     count: int = QueryParam(1, ge=1, le=8, description="New sessions to create and warm."),
     mode: str = QueryParam("", max_length=8, pattern=r"^(quick|full)?$"),
     wait: bool = QueryParam(False, description="Hold the request until the warm ends."),
+    request: Request = None,
 ) -> dict:
     """Create and warm sessions now. A warm is a minute or more of real
     browsing per session, so the default answers at once and warms in the
@@ -487,7 +640,7 @@ async def pool_warm(
         raise HTTPException(409, "the warm pool is off: set SEARCHIO_WARM_POOL_SIZE above 0")
     if wait:
         try:
-            reports = await eng.pool_warm(count, mode=mode)
+            reports = await _run_cancellable(request, eng.pool_warm(count, mode=mode))
         except SearchioError as exc:
             raise _http_error(exc) from exc
         return {"warmed": reports, **eng.pool_status()}
@@ -578,13 +731,16 @@ async def form_fill(req: FormFillRequest) -> dict:
 
 
 @app.post("/form/batch")
-async def form_batch(req: FormBatchRequest) -> dict:
+async def form_batch(req: FormBatchRequest, request: Request = None) -> dict:
     """Data entry: the same form once per record."""
     eng = _forms_engine()
-    return await _form_call(eng.form_fill_many(
-        req.url.strip(), req.records, form=req.form.strip() or None, submit=req.submit,
-        mode=req.mode, warm=req.warm, wait_ms=req.wait_ms, expect=req.expect,
-        stop_on_error=req.stop_on_error))
+    return await _form_call(_run_cancellable(
+        request,
+        eng.form_fill_many(
+            req.url.strip(), req.records, form=req.form.strip() or None, submit=req.submit,
+            mode=req.mode, warm=req.warm, wait_ms=req.wait_ms, expect=req.expect,
+            stop_on_error=req.stop_on_error),
+    ))
 
 
 @app.post("/form/close")
@@ -655,14 +811,17 @@ async def flows_show(name: str) -> dict:
 
 
 @app.post("/flows/{name}/run")
-async def flows_run(name: str, req: FlowRunRequest | None = None) -> dict:
+async def flows_run(name: str, req: FlowRunRequest | None = None, request: Request = None) -> dict:
     """Replay a flow with the given values. A run that stops is a 200 with
     ``ok: false``, the failing step and what the page showed."""
     eng = _flows_engine()
     req = req or FlowRunRequest()
     try:
-        res = await eng.flow_run(name, req.values, warm=req.warm, extract=req.extract,
-                                 keep_tab=req.keep_tab)
+        res = await _run_cancellable(
+            request,
+            eng.flow_run(name, req.values, warm=req.warm, extract=req.extract,
+                         keep_tab=req.keep_tab),
+        )
     except SearchioError as exc:
         raise _http_error(exc) from exc
     if res.get("reason") == "not_found":

@@ -417,15 +417,17 @@ _STATUS_KEYS = frozenset(("homestatus", "listingstatus", "availability", "availa
 _STATUS_OFF = re.compile(r"sold|pending|off_?\s?market|unavailable|out_?\s?of_?\s?stock|contingent|closed|inactive",
                          re.I)
 _STATUS_ON = re.compile(r"for_?\s?sale|for_?\s?rent|active|in_?\s?stock|available|coming_?\s?soon", re.I)
-_INVISIBLE = re.compile(r"<(script|style|noscript|template|svg)\b.*?</\1\s*>", re.S | re.I)
+_INVISIBLE_OPEN = re.compile(r"<(script|style|noscript|template|svg)\b[^>]*>", re.I)
 _TAG = re.compile(r"<[^>]+>")
 
 
 def _visible(html: str, cap: int = 400_000) -> str:
     """The text a browser would show, tags and scripts removed: a booking
     panel the prose extractor drops as chrome is still in it."""
+    from .extract import _strip_block_tags
+
     i = html.lower().find("<body")
-    body = _INVISIBLE.sub(" ", html[max(i, 0):])
+    body = _strip_block_tags(html[max(i, 0):], _INVISIBLE_OPEN, " ")
     text = embedded.html_mod.unescape(_TAG.sub("\n", body))
     return re.sub(r"\s*\n\s*", "\n", text)[:cap]
 _CAP_WORD = (("guest", "guests"), ("bedroom", "bedrooms"), ("bd", "bedrooms"), ("bed", "beds"),
@@ -514,10 +516,6 @@ def detail_facts(html: str, url: str = "") -> dict[str, Any]:
     if title:
         facts["title"] = title[:160]
     meta_text = "\n".join([title, *metas])
-    try:
-        prose = to_markdown(html, url)
-    except Exception:  # noqa: BLE001 -- the other sources still count
-        prose = ""
     visible = _visible(html)
     data = embedded.blobs(html)
     strings, lines, found = _strings(data)
@@ -542,7 +540,10 @@ def detail_facts(html: str, url: str = "") -> dict[str, Any]:
                                                               it.availability, re.I)
                                      and not re.search(r"out|un", it.availability, re.I) else "unavailable")
 
-    for source in (meta_text, prose, data_text, visible):
+    all_cap_keys = {"guests", "bedrooms", "beds", "baths", "sqft"}
+    for source in (meta_text, data_text, visible):
+        if all_cap_keys.issubset(facts):
+            break
         for m in _CAPACITY.finditer(source):
             unit = m.group(2).lower().split()[-1]
             key = next((name for stem, name in _CAP_WORD if unit.startswith(stem)), "")
@@ -551,19 +552,25 @@ def detail_facts(html: str, url: str = "") -> dict[str, Any]:
                 if key == "sqft" and n < 80:
                     continue
                 facts[key] = int(n) if n == int(n) else n
-    for source in (meta_text, prose):
+                if all_cap_keys.issubset(facts):
+                    break
+    for source in (meta_text, visible):
         if "rating" not in facts and (m := _RATING_TEXT.search(source)):
             r = float(m.group(1) or m.group(2))
             if 0 < r <= 5:
                 facts["rating"] = r
         if "reviews" not in facts and (m := _REVIEWS_TEXT.search(source)):
             facts["reviews"] = int(m.group(1).replace(",", ""))
+        if "rating" in facts and "reviews" in facts:
+            break
     for k in ("rating", "reviews"):
         if k not in facts and k in found:
             facts[k] = found[k]
 
     for m in _TEXT_LINE.finditer(visible):
         lines.append((" ".join(m.group(1).split()).strip(" :|"), m.group(2)))
+        if len(lines) >= 48:
+            break
     lines = list(dict.fromkeys(lines))[:12]
     if lines:
         facts["price_lines"] = [f"{label}: {amount}" for label, amount in lines]
@@ -865,8 +872,13 @@ async def deep_search(engine: Any, url: str = "", *, site: str = "", query: dict
             break
         html = res.body or ""
         final = res.final_url or cur
-        data = embedded.blobs(html)
-        got = page_rows(html, final, data=data)
+        if len(html) >= 32768:
+            data, got = await asyncio.to_thread(
+                lambda: ((d := embedded.blobs(html)), page_rows(html, final, data=d))
+            )
+        else:
+            data = embedded.blobs(html)
+            got = page_rows(html, final, data=data)
         new = []
         for r in got:
             k = _key(r)
@@ -926,17 +938,22 @@ async def deep_search(engine: Any, url: str = "", *, site: str = "", query: dict
         if total is not None and len(rows) >= total:
             stopped = "every reported result is in hand"
             break
+        from .net.ladder import domain_of as _domain_of
         from .paging import next_pages
 
+        cur_dom = _domain_of(final)
         backlog = [c for c in next_pages(html, final, data=data, rows_on_page=len(got),
                                          more_expected=bool(total and total > len(rows)))
-                   if c["url"] not in tried]
+                   if c["url"] not in tried
+                   and urlsplit(c["url"]).scheme in ("http", "https")
+                   and _domain_of(c["url"]) == cur_dom]
         if not backlog:
             stopped = "no next page found"
             break
         nxt = backlog.pop(0)
         cur, how = nxt["url"], nxt["how"]
-        await asyncio.sleep(page_delay)
+        if page_delay > 0 and not getattr(res, "from_cache", False):
+            await asyncio.sleep(page_delay)
     rows = rows[:max_rows]
 
     if filters and len(pages) > 1:
@@ -966,12 +983,14 @@ async def deep_search(engine: Any, url: str = "", *, site: str = "", query: dict
         guests = int(q.get("guests") or 0)
 
         async def one(row: dict) -> None:
+            # Pace OUTSIDE the concurrency gate so sleeping workers don't occupy
+            # active fetch slots.
+            async with pace:
+                wait = last[0] + detail_delay - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                last[0] = time.monotonic()
             async with gate:
-                async with pace:
-                    wait = last[0] + detail_delay - time.monotonic()
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-                    last[0] = time.monotonic()
                 d: dict[str, Any] = {"status": "ok"}
                 loop = asyncio.get_running_loop()
                 browser = {"rendered": True, "force_tier": 2}

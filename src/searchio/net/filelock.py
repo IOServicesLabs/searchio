@@ -23,7 +23,8 @@ class InterProcessLock:
 
     def __enter__(self) -> "InterProcessLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.path, flags, 0o600)
         handle = os.fdopen(fd, "a+b")
         self._handle = handle
         try:

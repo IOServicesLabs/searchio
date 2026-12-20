@@ -20,6 +20,7 @@ worth having even when the disallow rules are advisory here.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import logging
 import sqlite3
 import time
@@ -47,11 +48,18 @@ CREATE TABLE IF NOT EXISTS robots (
 MAX_RULES = 2000
 
 
+#: Maximum origins cached in memory per RobotsCache instance.
+MAX_ORIGINS = 4096
+
+_SAFE_PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/*$?=&+,;:@!'()")
+
+
 @dataclass
 class _Rule:
     allow: bool
     pattern: str
     glob: str  # pattern minus a trailing `$`, plus a trailing `*` when unanchored
+    prefix: str | None = None  # fast startswith prefix when rule has no '*' or '$'
 
 
 @dataclass
@@ -74,6 +82,8 @@ def _canon(path: str) -> str:
     "Disallow: /admin" and "/caf\u00e9" past "Disallow: /caf%C3%A9". The glob
     metacharacters '*' and '$' are left alone so patterns still compile.
     """
+    if "%" not in path and path.isascii() and set(path) <= _SAFE_PATH_CHARS:
+        return path
     out: list[str] = []
     i = 0
     n = len(path)
@@ -177,7 +187,11 @@ def parse_robots(text: str) -> dict[str, _Group]:
                 val = "/" + val
             for g in current:
                 if len(g.rules) < MAX_RULES:
-                    g.rules.append(_Rule(fld == "allow", val, _compile(val)))
+                    compiled = _compile(val)
+                    # Literal prefix rule (95%+ of robots.txt entries): no '*'
+                    # anywhere in pattern and no trailing '$'.
+                    pfx = compiled[:-1] if (compiled.endswith("*") and "*" not in compiled[:-1]) else None
+                    g.rules.append(_Rule(fld == "allow", val, compiled, pfx))
         elif fld == "crawl-delay":
             try:
                 delay = float(val)
@@ -185,6 +199,10 @@ def parse_robots(text: str) -> dict[str, _Group]:
                 continue
             for g in current:
                 g.crawl_delay = delay if delay > 0 else None
+    # Sort longest pattern first, Allow before Disallow on ties (RFC 9309), so
+    # _allowed() can short-circuit on the very first matching rule.
+    for g in groups.values():
+        g.rules.sort(key=lambda r: (-len(r.pattern), not r.allow))
     return groups
 
 
@@ -205,15 +223,14 @@ def _allowed(group: _Group | None, path: str) -> bool:
     """Longest matching rule wins; a tie goes to allow; no match allows."""
     if group is None:
         return True
-    best_len = -1
-    best_allow = True
     path = _canon(path)
     for r in group.rules:
-        if _glob(r.glob, path):
-            n = len(r.pattern)
-            if n > best_len or (n == best_len and r.allow):
-                best_len, best_allow = n, r.allow
-    return best_allow
+        if r.prefix is not None:
+            if path.startswith(r.prefix):
+                return r.allow
+        elif _glob(r.glob, path):
+            return r.allow
+    return True
 
 
 @dataclass
@@ -246,7 +263,7 @@ class RobotsCache:
         self._fetch = fetcher  # async (url) -> (status, text)
         self.policy = policy
         self.ttl_s = ttl_s
-        self._cache: dict[str, _Entry] = {}
+        self._cache: OrderedDict[str, _Entry] = OrderedDict()
         #: Persisted answers (robots_persist): a fresh process reads the
         #: origin's robots.txt from disk instead of paying a serial round
         #: trip before its first request to every host. Only DECIDED answers
@@ -327,30 +344,24 @@ class RobotsCache:
         170). The in-flight slot is always cleared, so a failed load never
         wedges later waves.
         """
-        fut = self._inflight.get(origin)
-        if fut is not None:
-            return await fut
-        loop = asyncio.get_event_loop()
-        fut = loop.create_future()
-        self._inflight[origin] = fut
-        try:
-            entry = await self._load(origin)
-            self._cache[origin] = entry
-            if not fut.done():
-                fut.set_result(entry)
-            return entry
-        except BaseException as exc:  # noqa: BLE001 -- propagate to every waiter
-            if not fut.done():
-                if isinstance(exc, asyncio.CancelledError):
-                    # A shutdown cancel: waiters see a cancel, and nothing
-                    # logs "Future exception was never retrieved".
-                    fut.cancel()
-                else:
-                    fut.set_exception(exc)
-                    fut.exception()  # retrieved even when nobody was waiting
-            raise
-        finally:
-            self._inflight.pop(origin, None)
+        task = self._inflight.get(origin)
+        if task is None:
+            async def _run() -> _Entry:
+                try:
+                    entry = await self._load(origin)
+                    self._cache[origin] = entry
+                    self._cache.move_to_end(origin)
+                    while len(self._cache) > MAX_ORIGINS:
+                        self._cache.popitem(last=False)
+                    return entry
+                finally:
+                    self._inflight.pop(origin, None)
+
+            task = asyncio.get_running_loop().create_task(_run())
+            self._inflight[origin] = task
+        # Shield from individual caller cancellation so cancelling caller #1
+        # does not cancel unrelated concurrent waiters for the same origin.
+        return await asyncio.shield(task)
 
     def _bg_done(self, t: asyncio.Task) -> None:
         self._bg.discard(t)
@@ -389,11 +400,17 @@ class RobotsCache:
         except (TypeError, ValueError):
             return None
         self._cache[origin] = entry
+        self._cache.move_to_end(origin)
+        while len(self._cache) > MAX_ORIGINS:
+            self._cache.popitem(last=False)
         return entry
 
     def close(self) -> None:
         for t in list(self._bg):
             t.cancel()
+        for t in list(self._inflight.values()):
+            t.cancel()
+        self._inflight.clear()
         if self._db is not None:
             self._db.close()
             self._db = None

@@ -346,6 +346,8 @@ class SessionStore:
         self._local_seen = False
         self._local_checked = float("-inf")
         self._sessions: dict[str, SiteSession] = {}   # key -> session
+        self._sorted_keys: list[str] = []
+        self._empty_dir_mtimes: dict[Path, int] = {}
         self._files: dict[Path, tuple[float, str]] = {}  # path -> (mtime, key)
         self._key_owner: dict[str, Path] = {}  # key -> the file that owns it
         self._pins_path = Path(state_dir) / "session_pins.json"
@@ -399,7 +401,7 @@ class SessionStore:
             hit = self._sessions.get(dom)
             if hit is not None:
                 return hit
-            for key in sorted(self._sessions):
+            for key in self._sorted_keys:
                 if _domain_matches(dom, key):
                     return self._sessions[key]
             return None
@@ -408,31 +410,59 @@ class SessionStore:
         """Re-read the directory: new/changed files re-parsed (a CHANGED file
         replaces its session even at the same key -- the cloud rotates cookie
         values in place), deleted files dropped. Called under the lock."""
+        folders = [f for f in (self._local if self._local_seen else None, self._dir) if f is not None]
+        if not self._files and folders:
+            # Fast path when no sessions exist: if no watched folder's mtime
+            # moved, skip scandir completely (1 stat instead of full glob).
+            unchanged = True
+            for folder in folders:
+                try:
+                    mt = folder.stat().st_mtime_ns
+                except OSError:
+                    unchanged = False
+                    break
+                if self._empty_dir_mtimes.get(folder) != mt:
+                    unchanged = False
+                    break
+            if unchanged:
+                return
         try:
             on_disk: dict[Path, float] = {}
-            for folder in (self._local if self._local_seen else None, self._dir):
-                if folder is None:
-                    continue
-                for p in sorted(folder.glob("*.json")):
+            dir_mtimes: dict[Path, int] = {}
+            for folder in folders:
+                dir_mtimes[folder] = folder.stat().st_mtime_ns
+                entries = []
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        if entry.name.endswith(".json"):
+                            entries.append(entry)
+                entries.sort(key=lambda e: e.name)
+                for entry in entries:
                     try:
-                        on_disk[p] = p.stat().st_mtime
+                        # os.scandir caches stat from FindFirstFile on Windows
+                        # (zero extra stat syscalls per file).
+                        on_disk[Path(entry.path)] = entry.stat().st_mtime
                     except OSError:
                         self.errors += 1
         except OSError:
             # Directory vanished (volume unmounted?): everything stops
             # matching until it comes back -- "no sessions", not an error.
             self._sessions.clear()
+            self._sorted_keys = []
+            self._empty_dir_mtimes.clear()
             self._files.clear()
             self._key_owner.clear()
             return
+        changed = False
         for path in list(self._files):
             if path not in on_disk:
                 _, key = self._files.pop(path)
-                # Note: every rescan globs NEW Path objects -- compare with ==,
+                # Note: every rescan creates new Path objects -- compare with ==,
                 # identity would never match across scans.
                 if self._key_owner.get(key) == path:
                     self._key_owner.pop(key, None)
                     self._sessions.pop(key, None)
+                    changed = True
                     log.info("sessions: %s gone; jar dropped", path.name)
                     # A colliding file may still hold this key: force its
                     # re-parse so the key is not lost until its mtime moves.
@@ -451,6 +481,7 @@ class SessionStore:
                     if self._key_owner.get(old_key) == path:
                         self._key_owner.pop(old_key, None)
                         self._sessions.pop(old_key, None)
+                        changed = True
                 continue
             self._files[path] = (mtime, sess.key)
             if prev is not None:
@@ -458,12 +489,20 @@ class SessionStore:
                 if old_key != sess.key and self._key_owner.get(old_key) == path:
                     self._key_owner.pop(old_key, None)
                     self._sessions.pop(old_key, None)
+                    changed = True
             # First file for a key owns it; a later collision keeps its mtime
             # bookmark so it is not re-parsed every scan, but never displaces.
             owner = self._key_owner.get(sess.key)
             if owner is None or owner == path:
                 self._key_owner[sess.key] = path
                 self._sessions[sess.key] = sess
+                changed = True
+        if changed:
+            self._sorted_keys = sorted(self._sessions)
+        if not self._files:
+            self._empty_dir_mtimes = dir_mtimes
+        else:
+            self._empty_dir_mtimes.clear()
 
     def _parse(self, path: Path, mtime: float) -> SiteSession | None:
         try:
@@ -791,6 +830,8 @@ class SessionStore:
             self._files[path] = (sess.mtime, key)
             self._key_owner[key] = path
             self._sessions[key] = sess
+            self._sorted_keys = sorted(self._sessions)
+            self._empty_dir_mtimes.clear()
         log.info("sessions: saved a %s sign-in for %s (%d cookies)", sess.method, key, len(cookies))
         return sess
 
@@ -829,6 +870,8 @@ class SessionStore:
             if sess is not None and sess.local:
                 self._sessions.pop(key, None)
                 self._key_owner.pop(key, None)
+                self._sorted_keys = sorted(self._sessions)
+                self._empty_dir_mtimes.clear()
                 had = True
             for p in [p for p in self._files if p == path]:
                 self._files.pop(p, None)

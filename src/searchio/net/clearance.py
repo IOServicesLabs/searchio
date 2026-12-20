@@ -213,6 +213,12 @@ class ClearanceStore:
         self.domain_scope = domain_scope
         self._db: sqlite3.Connection | None = None
         self._mem: dict[str, Clearance] = {}
+        # Bounded negative-lookup cache so ordinary hosts without clearance
+        # skip 1-4 synchronous SQLite SELECTs per request (TTL keeps cross-process
+        # captures fresh).
+        self._misses: dict[str, float] = {}
+        self._pending_uses: dict[str, int] = {}
+        self._pending_use_total = 0
         #: sqlite failures degrade to the in-memory layer and are counted,
         #: never raised (bug 71 -- the bug-67 class): a corrupt file used to
         #: raise out of Ladder construction, a locked db out of put() after
@@ -240,19 +246,14 @@ class ClearanceStore:
             log.warning("clearance store: %s (%s)", self.last_error, what)
 
     def _exec(self, sql: str, params: tuple, what: str):
-        """Run one statement + commit; a failure is counted and yields None."""
+        """Run one statement + commit atomically under the connection lock."""
         if self._db is None:
             return None
         try:
-            cur = self._db.execute(sql, params)
-            self._db.commit()
-            return cur
+            with self._db.transaction():
+                return self._db.execute(sql, params)
         except sqlite3.Error as exc:
             self._fail(exc, what)
-            try:
-                self._db.rollback()
-            except sqlite3.Error:
-                pass
             return None
 
     @staticmethod
@@ -279,13 +280,17 @@ class ClearanceStore:
         return Clearance(domain, {str(k): str(v) for k, v in cookies.items()},
                          str(row[1] or ""), captured, uses, expires)
 
-    def get(self, domain: str) -> Clearance | None:
-        """Return usable clearance for this domain, or None."""
-        c = self._get_exact(domain)
+    @staticmethod
+    def _scope_key(domain: str, tenant: str = "") -> str:
+        return f"{tenant}@{domain}" if tenant else domain
+
+    def get(self, domain: str, *, tenant: str = "") -> Clearance | None:
+        """Return usable clearance for this domain (and optional tenant), or None."""
+        c = self._get_exact(self._scope_key(domain, tenant))
         if c is not None or not self.domain_scope:
             return c
         for key in self._parent_keys(domain):
-            c = self._get_exact(key)
+            c = self._get_exact(self._scope_key(key, tenant))
             if c is not None:
                 return c
         return None
@@ -303,6 +308,10 @@ class ClearanceStore:
             return None
         c = self._mem.get(domain)
         if c is None and self._db is not None:
+            now = time.monotonic()
+            miss_until = self._misses.get(domain)
+            if miss_until is not None and miss_until > now:
+                return None
             row = None
             try:
                 row = self._db.execute(
@@ -314,49 +323,84 @@ class ClearanceStore:
             if row:
                 c = self._from_row(domain, row)
             if c:
+                self._misses.pop(domain, None)
+                if len(self._mem) >= 4096:
+                    self._mem.pop(next(iter(self._mem)))
                 self._mem[domain] = c
+            else:
+                if len(self._misses) >= 4096:
+                    self._misses.pop(next(iter(self._misses)))
+                self._misses[domain] = now + 5.0
         if c and c.fresh(self.ttl_s, max_ttl_s=self.max_ttl_s):
             return c
         return None
 
     def put(self, domain: str, cookies: dict[str, str], user_agent: str = "",
             *, expires: float = 0.0,
-            scoped: dict[str, dict[str, str]] | None = None) -> None:
+            scoped: dict[str, dict[str, str]] | None = None,
+            tenant: str = "") -> None:
         """``expires``: the challenge cookie's own expiry (0 = unknown).
         ``scoped``: parent-domain cookies (see :func:`parent_scoped`), banked
         under "." + parent when the store's ``domain_scope`` is on."""
         if not self.enabled or not cookies:
             return
-        rows = [(domain, cookies)]
+        rows = [(self._scope_key(domain, tenant), cookies)]
         if self.domain_scope:
-            rows += [("." + parent, ck) for parent, ck in (scoped or {}).items() if ck]
+            rows += [(self._scope_key("." + parent, tenant), ck)
+                     for parent, ck in (scoped or {}).items() if ck]
         for key, ck in rows:
             c = Clearance(key, ck, user_agent, time.time(), 0, float(expires or 0))
+            self._misses.pop(key, None)
+            self._pending_uses.pop(key, None)
+            if len(self._mem) >= 4096 and key not in self._mem:
+                self._mem.pop(next(iter(self._mem)))
             self._mem[key] = c
             self._exec(
                 "INSERT OR REPLACE INTO clearance "
                 "(domain, cookies, user_agent, captured, uses, expires) VALUES (?,?,?,?,0,?)",
                 (key, json.dumps(ck), user_agent, c.captured, c.expires), "write dropped")
 
-    def _serving_key(self, domain: str) -> str:
+    def _serving_key(self, domain: str, *, tenant: str = "") -> str:
         """The row ``get(domain)`` answers from: the host's own, else the
         first live parent-scoped one."""
-        if not self.domain_scope or self._get_exact(domain) is not None:
-            return domain
+        scoped = self._scope_key(domain, tenant)
+        if not self.domain_scope or self._get_exact(scoped) is not None:
+            return scoped
         for key in self._parent_keys(domain):
-            if self._get_exact(key) is not None:
-                return key
-        return domain
+            skey = self._scope_key(key, tenant)
+            if self._get_exact(skey) is not None:
+                return skey
+        return scoped
 
-    def record_use(self, domain: str) -> None:
-        domain = self._serving_key(domain)
+    def _flush_uses(self) -> None:
+        if not self._pending_uses or self._db is None:
+            self._pending_uses.clear()
+            self._pending_use_total = 0
+            return
+        batch = list(self._pending_uses.items())
+        self._pending_uses.clear()
+        self._pending_use_total = 0
+        try:
+            with self._db.transaction():
+                for dom, delta in batch:
+                    self._db.execute(
+                        "UPDATE clearance SET uses = uses + ? WHERE domain = ?", (delta, dom)
+                    )
+        except sqlite3.Error as exc:
+            self._fail(exc, "use count not persisted")
+
+    def record_use(self, domain: str, *, tenant: str = "") -> None:
+        domain = self._serving_key(domain, tenant=tenant)
         c = self._mem.get(domain)
         if c:
             c.uses += 1
-        self._exec("UPDATE clearance SET uses = uses + 1 WHERE domain = ?", (domain,),
-                   "use count not persisted")
+        # Batch use-count commits instead of fsyncing on every single request.
+        self._pending_uses[domain] = self._pending_uses.get(domain, 0) + 1
+        self._pending_use_total += 1
+        if self._pending_use_total >= 16:
+            self._flush_uses()
 
-    def drop(self, domain: str, *, older_than: float | None = None) -> None:
+    def drop(self, domain: str, *, older_than: float | None = None, tenant: str = "") -> None:
         """Forget clearance that did not work -- a replayed cookie that gets a
         403 is worse than none, because it wastes a tier and looks like a
         replay attack.
@@ -367,12 +411,14 @@ class ClearanceStore:
         caller's browser rescue, while this request was in flight -- is not
         the one that failed and stays.
         """
-        domain = self._serving_key(domain)
+        domain = self._serving_key(domain, tenant=tenant)
         if older_than is not None:
             cur = self._mem.get(domain) or self._get_exact(domain)
             if cur is not None and cur.captured >= older_than:
                 return
         self._mem.pop(domain, None)
+        self._misses.pop(domain, None)
+        self._pending_uses.pop(domain, None)
         if self._exec("DELETE FROM clearance WHERE domain = ?", (domain,),
                       "drop not persisted") is None and self._db is not None:
             # The row survived on disk; make sure the next get() cannot
@@ -380,6 +426,7 @@ class ClearanceStore:
             self._mem[domain] = Clearance(domain, {}, "", 0.0)
 
     def all(self) -> list[Clearance]:
+        self._flush_uses()
         if self._db is None:
             return list(self._mem.values())
         try:
@@ -398,6 +445,7 @@ class ClearanceStore:
         return out
 
     def close(self) -> None:
+        self._flush_uses()
         if self._db:
             self._db.close()
             self._db = None

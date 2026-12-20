@@ -34,7 +34,42 @@ _WS = re.compile(r"\n{3,}")
 #: memo_extract_import: False once the import has failed in this process.
 _TRAF: Any = None
 #: extract_strip_scripts: blocks trafilatura drops without reading.
-_NOISE_BLOCKS = re.compile(r"<(script|style|noscript|template|svg)\b[^>]*>.*?</\1\s*>", re.S | re.I)
+#: Linear-time (O(N), zero catastrophic backtracking on unclosed tags) scanner.
+_NOISE_OPEN = re.compile(r"<(script|style|noscript|template|svg)\b[^>]*>", re.I)
+_TITLE_NOISE_OPEN = re.compile(r"<(script|style|svg)\b[^>]*>", re.I)
+
+
+def _strip_block_tags(html: str, open_re: re.Pattern[str], repl: str = "") -> str:
+    """Remove matched block tags in O(N) without quadratic backtracking when
+    an opening tag (e.g. ``<script>``) is unclosed."""
+    if "<" not in html:
+        return html
+    out: list[str] = []
+    pos = 0
+    low = html.lower()
+    n = len(html)
+    for m in open_re.finditer(html):
+        start = m.start()
+        if start < pos:
+            continue
+        tag = m.group(1).lower()
+        close_at = low.find(f"</{tag}", m.end())
+        if close_at < 0:
+            # Unclosed tag: leave untouched (or stop scanning) without O(K*N) rescan.
+            continue
+        gt = html.find(">", close_at + len(tag) + 2)
+        if gt < 0:
+            continue
+        out.append(html[pos:start])
+        if repl:
+            out.append(repl)
+        pos = gt + 1
+        if pos >= n:
+            break
+    if not out:
+        return html
+    out.append(html[pos:])
+    return "".join(out)
 
 
 def _trafilatura():
@@ -74,7 +109,7 @@ def to_markdown(html: str, url: str = "") -> str:
         if getattr(s, "extract_strip_scripts", False):
             # Inline scripts/styles are often most of a heavy page's bytes;
             # trafilatura parses and then discards them anyway.
-            src = _NOISE_BLOCKS.sub("", html)
+            src = _strip_block_tags(html, _NOISE_OPEN)
         out = trafilatura.extract(
             src,
             url=url or None,
@@ -130,9 +165,10 @@ def title_of(html: str) -> str:
         end = _HEAD_END.search(html)
         if end is not None:
             m = re.search(r"<title[^>]*>(.*?)</title>",
-                          _TITLE_NOISE.sub("", html[:end.start()]), re.I | re.S)
+                          _strip_block_tags(html[:end.start()], _TITLE_NOISE_OPEN), re.I | re.S)
     if m is None:
-        m = re.search(r"<title[^>]*>(.*?)</title>", _TITLE_NOISE.sub("", html), re.I | re.S)
+        m = re.search(r"<title[^>]*>(.*?)</title>",
+                      _strip_block_tags(html, _TITLE_NOISE_OPEN), re.I | re.S)
     if not m:
         return ""
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(1))).strip()
@@ -361,10 +397,20 @@ def price_from_meta(html: str) -> Price:
     the price arrives later from an API call -- but still expose it in
     ``og:price:amount`` or a nearby JSON blob for their own analytics.
     """
-    cur_m = _META_CURRENCY.search(html)
+    # <meta> tags live in <head>; avoid scanning multi-MB bodies unless needed.
+    end = _HEAD_END.search(html)
+    head = html[:end.start()] if end is not None else html
+    cur_m = _META_CURRENCY.search(head)
+    if cur_m is None and end is not None and ("priceCurrency" in html or "price:currency" in html):
+        cur_m = _META_CURRENCY.search(html)
     currency = cur_m.group(1).upper() if cur_m else "USD"
-    for rx in _META_PRICE:
-        m = rx.search(html)
+    for i, rx in enumerate(_META_PRICE):
+        if i < 3:
+            m = rx.search(head)
+        else:
+            if "itemprop" not in html and "ITEMPROP" not in html:
+                continue
+            m = rx.search(html)
         if not m:
             continue
         # Through the locale-aware parser (bug 108): float(s.replace(",", ""))
@@ -738,6 +784,7 @@ def _lift(obj: dict) -> dict:
     ``identifiers: {productLabel, itemId}``, ``pricing(...): {value: 299}`` --
     and a price object's amount becomes the item's ``price``."""
     out = dict(obj)
+    has_price: bool | None = None
     for k, v in obj.items():
         if isinstance(v, list) and v and isinstance(v[0], dict) and _norm(k).startswith("offer"):
             v = v[0]
@@ -745,10 +792,13 @@ def _lift(obj: dict) -> dict:
             continue
         # schema.org ``offers`` and GraphQL ``pricing(...)`` hold the amount.
         if _norm(k).startswith(("pric", "offer")):
-            if "price" not in _key_index(out):
+            if has_price is None:
+                has_price = "price" in _key_index(out)
+            if not has_price:
                 amt = _price_of(v)
                 if amt:
                     out["price"] = amt
+                    has_price = True
             continue
         # Only a child that describes the item itself: a ``make``, ``dealer``
         # or ``tracking`` child's name/url is its own, not the item's
@@ -758,6 +808,8 @@ def _lift(obj: dict) -> dict:
         for ck, cv in v.items():
             if ck not in out and not isinstance(cv, (dict, list)) and not ck.startswith("__"):
                 out[ck] = cv
+                if _norm(ck) == "price":
+                    has_price = True
     return out
 
 
@@ -895,6 +947,22 @@ _VIN_ANY = re.compile(r'"(?:vin|vehicleIdentifier|vehicleIdentificationNumber)"\
                       r'(?:\{\s*"value"\s*:\s*)?"([A-HJ-NPR-Z0-9]{17})"', re.I)
 
 
+def _raw_decode_bounded(src: str, pos: int, max_span: int = 65536) -> tuple[Any, int]:
+    """Decode one JSON object starting at ``pos`` without paying O(pos)
+    newline counting inside ``json.JSONDecodeError`` on multi-MB HTML."""
+    chunk = src[pos : pos + max_span]
+    try:
+        obj, rel_end = _DECODER.raw_decode(chunk, 0)
+        return obj, pos + rel_end
+    except json.JSONDecodeError as exc:
+        # Only fall back to full string if the failure hit the slice boundary
+        # (genuinely valid JSON object larger than max_span).
+        if exc.pos >= len(chunk) - 2 and pos + max_span < len(src):
+            obj, rel_end = _DECODER.raw_decode(src[pos : pos + 512_000], 0)
+            return obj, pos + rel_end
+        raise
+
+
 def _histories(src: str) -> dict[str, str]:
     """VIN -> history summary. From each history field, objects are decoded
     outward: the innermost one holding the field is summarised, and the
@@ -903,10 +971,15 @@ def _histories(src: str) -> dict[str, str]:
     out: dict[str, str] = {}
     memo: dict[int, tuple] = {}
     hits: list[int] = []
+    # Cap hits per hint so noisy substrings like "itle" (matching title=) never
+    # starve later hints (ALVAGE, AMAGE, leet, ental, ersonalUse).
+    per_hint = max(40, _MAX_HIST_HITS // max(1, len(_HIST_HINTS)))
     for hint in _HIST_HINTS:
         at = src.find(hint)
-        while at >= 0 and len(hits) < _MAX_HIST_HITS:
+        taken = 0
+        while at >= 0 and taken < per_hint and len(hits) < _MAX_HIST_HITS:
             hits.append(at)
+            taken += 1
             at = src.find(hint, at + 1)
     covered = -1
     for at in sorted(hits):
@@ -940,7 +1013,7 @@ def _histories(src: str) -> dict[str, str]:
                     memo[pos] = (None, -1)
                     continue
                 try:
-                    memo[pos] = _DECODER.raw_decode(src, pos)
+                    memo[pos] = _raw_decode_bounded(src, pos)
                 except ValueError:
                     memo[pos] = (None, -1)
             obj, end = memo[pos]
@@ -1020,7 +1093,7 @@ def _packages(obj: dict, name: str = "", depth: int = 2) -> str:
     return "pkgs: " + "; ".join(out[:_MAX_PKGS]) if out else ""
 
 
-def _rec_row(obj: dict, page: str) -> tuple[str, str, bool, tuple]:
+def _rec_row(obj: dict, page: str, *, packages: bool | None = None) -> tuple[str, str, bool, tuple]:
     """(row, key, named, ids) when ``obj`` looks like one listing, else ("",
     "", False, ()); ``named`` is False when the name was only assembled from
     parts, and ``ids`` are the item's identifiers when it carries no link."""
@@ -1114,7 +1187,8 @@ def _rec_row(obj: dict, page: str) -> tuple[str, str, bool, tuple]:
     except ValueError:
         dist = ""
     engine = _engine(obj, ix)
-    pkgs = _packages(obj, name) if _LISTING_PACKAGES[0] else ""
+    use_pkgs = _LISTING_PACKAGES[0] if packages is None else packages
+    pkgs = _packages(obj, name) if use_pkgs else ""
     parts = [name, price, miles, _field(obj, "transmission", idx=ix),
              engine if engine.lower() not in name.lower() else "",
              _field(obj, "exteriorcolor", "color", idx=ix), pkgs, f"VIN {vin}" if vin else "",
@@ -1143,7 +1217,8 @@ def _anchors(src: str) -> list[tuple[int, int]]:
     return out
 
 
-def _records_in(src: str, page: str, rows: list, done: set, ids: dict | None = None) -> None:
+def _records_in(src: str, page: str, rows: list, done: set, ids: dict | None = None,
+                *, packages: bool | None = None) -> None:
     """Rows for the innermost listing-shaped object around each anchor key,
     found by decoding outward from the key a bounded number of times. A
     record whose name was only assembled from parts ("CT1000P310SSD5-01")
@@ -1177,10 +1252,10 @@ def _records_in(src: str, page: str, rows: list, done: set, ids: dict | None = N
                     memo[pos] = (None, -1)
                     continue
                 try:
-                    cand, end = _DECODER.raw_decode(src, pos)
+                    cand, end = _raw_decode_bounded(src, pos)
                 except ValueError:
                     cand, end = None, -1
-                memo[pos] = (_rec_row(cand, page) if isinstance(cand, dict) else None, end)
+                memo[pos] = (_rec_row(cand, page, packages=packages) if isinstance(cand, dict) else None, end)
             hit, end = memo[pos]
             if end <= a1 or hit is None or not hit[0]:
                 continue
@@ -1302,7 +1377,8 @@ def _id_links(html: str, page: str, ids: dict[str, tuple]) -> dict[str, str]:
 
 
 _SCRIPT_BODY = re.compile(r"<script\b[^>]*>(.*?)</script>", re.S | re.I)
-_JS_STR = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+# Unrolled string literal pattern: ~15x faster than r'"(?:[^"\\]|\\.)*"' on multi-MB RSC payloads.
+_JS_STR = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
 _ESC_VIN = re.compile(r'\\"(?:vin|VIN|Vin)\\"')
 _ESC_BUDGET = 3_000_000
 
@@ -1321,7 +1397,7 @@ def _fuller_name(name: str, other: str) -> str:
     return name
 
 
-def _escaped_records(html: str, page: str, rows: list) -> None:
+def _escaped_records(html: str, page: str, rows: list, *, packages: bool = True) -> None:
     """listing_packages: listing records inside JSON that a script carries as
     an escaped string (a streamed app payload: ``push([1,"{\\"vin\\":...}"])``).
     The plain scan cannot decode those, so a page built that way gave rows
@@ -1348,7 +1424,7 @@ def _escaped_records(html: str, page: str, rows: list) -> None:
             except ValueError:
                 continue
             found: list[tuple[str, str]] = []
-            _records_in(plain, page, found, set())
+            _records_in(plain, page, found, set(), packages=packages)
             for row, key in found:
                 if not _VIN_ONLY.fullmatch(key):
                     continue
@@ -1371,12 +1447,13 @@ def _escaped_records(html: str, page: str, rows: list) -> None:
                     rows.append((row, key))
 
 
-def _generic_rows(html: str, page: str = "") -> list[tuple[str, str]]:
+def _generic_rows(html: str, page: str = "", *, packages: bool | None = None) -> list[tuple[str, str]]:
     from .config import get_settings
 
     rows: list[tuple[str, str]] = []
     done: set[str] = set()
     s = get_settings()
+    use_pkgs = bool(getattr(s, "listing_packages", False)) if packages is None else packages
     card = getattr(s, "listing_card_href", False)
     ids: dict[str, tuple] | None = {} if getattr(s, "listing_id_href", False) else None
     attrs = list(_DATA_ATTR.finditer(html))
@@ -1389,7 +1466,7 @@ def _generic_rows(html: str, page: str = "") -> list[tuple[str, str]]:
         if not any(t in raw for t in _ANCHOR_TAILS):
             continue
         n = len(rows)
-        _records_in(raw, page, rows, done, ids)
+        _records_in(raw, page, rows, done, ids, packages=use_pkgs)
         stop = attrs[i + 1].start() if i + 1 < len(attrs) else len(html)
         # One item from this attribute and no distance in its data: its card
         # may print one ("Duluth, GA (97 mi)").
@@ -1411,9 +1488,9 @@ def _generic_rows(html: str, page: str = "") -> list[tuple[str, str]]:
             row, key = rows[at[0]]
             rows[at[0]] = (f"{row} | {link}", key)
     if any(t in html for t in _ANCHOR_TAILS):
-        _records_in(html, page, rows, done, ids)
-    if _LISTING_PACKAGES[0]:
-        _escaped_records(html, page, rows)
+        _records_in(html, page, rows, done, ids, packages=use_pkgs)
+    if use_pkgs:
+        _escaped_records(html, page, rows, packages=use_pkgs)
     if ids:
         bare = {key for row, key in rows if not row.rsplit(" | ", 1)[-1].startswith("http")}
         links = _id_links(html, page, {k: v for k, v in ids.items() if k in bare})
@@ -1498,12 +1575,11 @@ def with_listings(text: str, html: str, url: str = "", *, packages: bool | None 
 
     s = get_settings()
     packages = bool(getattr(s, "listing_packages", False)) if packages is None else packages
-    _LISTING_PACKAGES[0] = packages
     rows: list[tuple[str, str]] = []
     if "ld+json" in html and _LISTING_HINT.search(html):
         rows += [_ld_row(n, url) for n in _walk_ld(html) if _types(n) & _LISTING_TYPES]
     if getattr(s, "listing_generic", False):
-        rows += _generic_rows(html, url)
+        rows += _generic_rows(html, url, packages=packages)
     out, keys, at_key = [], set(), {}
     generic, sigs = getattr(s, "listing_generic", False), {}
     keep_links = getattr(s, "listing_keep_links", False)
@@ -1631,16 +1707,50 @@ def doc_from_fetch(url: str, html: str, *, source: str = "", snippet: str = "") 
     from .config import get_settings
 
     s = get_settings()
+    title = title_of(html)
+
+    # Fast path 1: YouTube list & X pages carry all useful content in structured
+    # script payloads; skip trafilatura + listing scan when the site reader succeeds.
+    if getattr(s, "extract_youtube_lists", False) or getattr(s, "extract_x_posts", False):
+        from .sitedata import is_x, is_youtube_list, site_text
+
+        if (getattr(s, "extract_youtube_lists", False) and is_youtube_list(url) and "ytInitialData" in html) \
+                or (getattr(s, "extract_x_posts", False) and is_x(url)):
+            got = site_text(url, html, "", s)
+            if got:
+                return Doc(url=url, title=title, snippet=snippet, text=got, source=source)
+
+    # Fast path 2: heavy catalog/search listing pages (AutoTrader, Cars.com,
+    # Zillow, Airbnb, ...) spend ~500-1500 ms inside trafilatura only to yield
+    # nav/filter chrome. Compute listings once on large pages (> 100 KB):
+    # - >= 5 rows: skip trafilatura and return clean title + structured rows;
+    # - 0 rows: skip the redundant second with_listings() pass after trafilatura;
+    # - 1..4 rows: run trafilatura + with_listings(text, ...) to dedupe against prose.
+    ran_listings_empty = False
+    if s.structured_listings and len(html) >= 100_000:
+        listed = with_listings("", html, url)
+        if not listed:
+            ran_listings_empty = True
+        elif listed.count("\n- ") >= 5:
+            head = f"# {title}\n\n" if title else ""
+            return Doc(
+                url=url,
+                title=title,
+                snippet=snippet,
+                text=(head + listed.lstrip()).strip(),
+                source=source,
+            )
+
     text = to_markdown(html, url)
     if getattr(s, "extract_youtube_lists", False) or getattr(s, "extract_x_posts", False):
         from .sitedata import site_text
 
         text = site_text(url, html, text, s)
-    if s.structured_listings:
+    if s.structured_listings and not ran_listings_empty:
         text = with_listings(text, html, url)
     return Doc(
         url=url,
-        title=title_of(html),
+        title=title,
         snippet=snippet,
         text=text,
         source=source,

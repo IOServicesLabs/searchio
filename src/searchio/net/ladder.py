@@ -123,53 +123,141 @@ def _header_charset(content_type: str) -> str | None:
 _REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
 
 
-def _refused_target(url: str) -> str | None:
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_ULA_NET = ipaddress.ip_network("fc00::/7")
+_PRIVATE_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+class _LadderNetCtx:
+    """Instance-scoped DNS cache, resolution settings, and SSRF policy.
+
+    Keeps separate Ladder instances (and unit tests) completely isolated from
+    one another instead of leaking through process-wide mutable globals.
+    """
+
+    __slots__ = (
+        "dns_cache",
+        "dns_ttl",
+        "dns_last",
+        "dns_stale",
+        "dns_race",
+        "dns_race_extra",
+        "host_addrs",
+        "preresolved",
+        "meta_strict",
+        "allow_private_networks",
+        "sidecar_ports",
+    )
+
+    def __init__(
+        self,
+        *,
+        dns_ttl: float = 0.0,
+        dns_stale: bool = False,
+        dns_race: bool = False,
+        dns_race_extra: list[str] | None = None,
+        meta_strict: bool = False,
+        allow_private_networks: bool = True,
+        sidecar_ports: frozenset[int] = frozenset(),
+    ) -> None:
+        self.dns_cache: dict[tuple[str, int], tuple[float, list]] = {}
+        self.dns_ttl: float = float(dns_ttl)
+        self.dns_last: dict[tuple[str, int], list] = {}
+        self.dns_stale: bool = bool(dns_stale)
+        self.dns_race: bool = bool(dns_race)
+        self.dns_race_extra: list[str] = list(dns_race_extra or ())
+        self.host_addrs: dict[str, tuple] = {}
+        self.preresolved: dict[tuple[str, int], tuple[float, list]] = {}
+        self.meta_strict: bool = bool(meta_strict)
+        self.allow_private_networks: bool = bool(allow_private_networks)
+        self.sidecar_ports: frozenset[int] = sidecar_ports
+
+
+_CUR_NET_CTX: contextvars.ContextVar[_LadderNetCtx | None] = contextvars.ContextVar(
+    "_searchio_net_ctx", default=None
+)
+
+
+def _refused_target(
+    url: str,
+    *,
+    allow_private: bool | None = None,
+    sidecar_ports: frozenset[int] | None = None,
+) -> str | None:
     """Policy refusal for a fetch or redirect target, ``None`` if allowed.
 
-    Two classes never get fetched, at any tier, on any hop:
-
-    * non-http(s) schemes -- file: is local-file inclusion, javascript: is
-      script-in-page-context, ftp: is a protocol the ladder doesn't speak.
-      (The clients used to refuse these natively; the guard makes the
-      refusal explicit now that redirects are followed by hand.)
-    * link-local and unspecified IP literals -- 169.254.169.254 is the
-      cloud metadata endpoint and the canonical SSRF target; 0.0.0.0/::
-      are not routable destinations at all. IPv4-mapped IPv6 literals
-      (``::ffff:a9fe:a9a9``) are unwrapped before the check, and IPv6
-      link-local (fe80::/10) counts too.
-
-    Loopback and RFC1918 literals stay allowed: the control suite runs on
-    127.0.0.1 and intranet targets are a legitimate user-driven fetch.
-    Hostnames pass the literal check -- their ADDRESSES are vetted at
-    connect time by ``_resolve_checked`` (bug 27), which shares the
-    ``_refused_ip`` predicate.
+    Blocks at the URL-literal boundary:
+    * non-http(s) schemes (file:, javascript:, gopher:, ftp:, ...);
+    * link-local and unspecified IP literals (169.254.169.254, fe80::/10,
+      0.0.0.0, ::, and IPv4-mapped IPv6 equivalents);
+    * when ``allow_private=False`` (enterprise/multi-tenant SSRF mode):
+      also refuses loopback, RFC1918, CGNAT (100.64/10), IPv6 ULA (fc00::/7),
+      multicast/reserved IPs, ``localhost`` / ``*.localhost`` / ``*.local`` /
+      ``*.internal`` hostnames, and local sidecar ports.
     """
+    ctx = _CUR_NET_CTX.get()
+    if allow_private is None:
+        allow_private = ctx.allow_private_networks if ctx is not None else True
+    if sidecar_ports is None and ctx is not None:
+        sidecar_ports = ctx.sidecar_ports
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         return f"scheme:{parts.scheme or 'none'}"
-    host = parts.hostname or ""
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    if not allow_private:
+        if host == "localhost" or host.endswith(_PRIVATE_HOST_SUFFIXES):
+            return f"private_host:{host}"
     try:
         ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(host)
     except ValueError:
         return None  # a hostname, not an IP literal
-    return _refused_ip(ip)
+    why = _refused_ip(ip, allow_private=allow_private)
+    if why:
+        return why
+    if sidecar_ports and ip.is_loopback and parts.port in sidecar_ports and not allow_private:
+        return f"sidecar_port:{parts.port}"
+    return None
 
 
-def _refused_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
+def _refused_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool | None = None,
+) -> str | None:
     """The address classes no fetch may dial, ``None`` if allowed.
 
     Shared by the URL-literal guard (``_refused_target``) and the
     connect-time resolution guard (``_resolve_checked``): an IPv4-mapped
     IPv6 address is unwrapped first, link-local (169.254/16, fe80::/10) is
     the cloud-metadata SSRF class, unspecified (0.0.0.0, ::) is not a
-    routable destination.
+    routable destination. When ``allow_private=False``, loopback, RFC1918,
+    CGNAT (100.64.0.0/10), IPv6 ULA (fc00::/7), multicast, and reserved
+    ranges are refused as well.
     """
+    if allow_private is None:
+        ctx = _CUR_NET_CTX.get()
+        allow_private = ctx.allow_private_networks if ctx is not None else True
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if ip.is_link_local:
         return f"link_local:{ip}"
     if ip.is_unspecified:
         return f"unspecified:{ip}"
+    if not allow_private:
+        if ip.is_loopback:
+            return f"loopback:{ip}"
+        if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+            return f"cgnat:{ip}"
+        if isinstance(ip, ipaddress.IPv6Address) and ip in _ULA_NET:
+            return f"ula:{ip}"
+        if ip.is_private:
+            return f"private:{ip}"
+        if ip.is_multicast:
+            return f"multicast:{ip}"
+        if ip.is_reserved:
+            return f"reserved:{ip}"
     return None
 
 
@@ -180,6 +268,91 @@ def _refused_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None
 #: or boots a browser for a page one GET away. The contract below is
 #: mirrored EXACTLY by the engine (se-net's navigate); span control rows
 #: 100-118 pin both stacks over the wire.
+#: Per-task curl_options for _PinnedAsyncSession so concurrent coroutines
+#: awaiting pop_curl() never race on session.curl_options.
+_CUR_CURL_OPTIONS: contextvars.ContextVar[dict] = contextvars.ContextVar(
+    "_searchio_curl_options", default={}
+)
+
+_MAX_PINNED_RESOLVE = 256
+
+
+def _with_resolve_eviction(pins: OrderedDict, opts: dict | None) -> dict:
+    """Group multi-IP RESOLVE entries per host:port into libcurl's multi-address
+    format (``host:port:ip1,ip2``), emit ``-host:port`` at most once when the
+    pinned IP set changes (preserving Happy Eyeballs / dual-stack failover),
+    and evict LRU entries past _MAX_PINNED_RESOLVE."""
+    if not opts:
+        return {}
+    from curl_cffi import CurlOpt
+
+    entries = opts.get(CurlOpt.RESOLVE)
+    if not entries:
+        return dict(opts)
+    grouped: OrderedDict[str, list[str]] = OrderedDict()
+    passthrough: list[str] = []
+    for item in entries:
+        parts = item.rsplit(":", 2)
+        if len(parts) == 3 and not parts[0].startswith("-"):
+            hp = f"{parts[0]}:{parts[1]}"
+            ip_val = parts[2]
+            ips = grouped.setdefault(hp, [])
+            if ip_val not in ips:
+                ips.append(ip_val)
+        else:
+            passthrough.append(item)
+    out_entries: list[str] = list(passthrough)
+    for hp, ips in grouped.items():
+        ips_csv = ",".join(ips)
+        prev = pins.get(hp)
+        if prev != ips_csv:
+            out_entries.append(f"-{hp}")
+            out_entries.append(f"{hp}:{ips_csv}")
+            pins[hp] = ips_csv
+        pins.move_to_end(hp)
+    while len(pins) > _MAX_PINNED_RESOLVE:
+        old_hp, _ = pins.popitem(last=False)
+        out_entries.append(f"-{old_hp}")
+    merged = dict(opts)
+    if out_entries:
+        merged[CurlOpt.RESOLVE] = out_entries
+    else:
+        merged.pop(CurlOpt.RESOLVE, None)
+    return merged
+
+
+def _make_async_cffi_session(target: str, max_clients: int):
+    import warnings
+
+    from curl_cffi.requests import AsyncSession
+    try:
+        from curl_cffi.requests.exceptions import CurlCffiWarning
+    except Exception:
+        CurlCffiWarning = UserWarning
+
+    class _PinnedAsyncSession(AsyncSession):
+        @property
+        def curl_options(self) -> dict:
+            return _CUR_CURL_OPTIONS.get()
+
+        @curl_options.setter
+        def curl_options(self, value: dict) -> None:
+            pass
+
+    warnings.filterwarnings(
+        "ignore",
+        message=r"(?s).*Proactor.*",
+        category=CurlCffiWarning,
+    )
+    sess = _PinnedAsyncSession(
+        impersonate=target,
+        discard_cookies=True,
+        max_clients=max(24, max_clients),
+    )
+    sess._searchio_resolve_pins = OrderedDict()
+    return sess
+
+
 _META_REFRESH_MAX_HOPS = 10    # mirrors the HTTP redirect budget
 _META_REFRESH_MAX_DELAY_S = 5.0  # above this the interstitial IS the document
 _META_HEAD_BYTES = 65536       # the refresh contract lives in the head window
@@ -231,7 +404,8 @@ def _meta_refresh_target(
     if status != 200 or "html" not in content_type.lower():
         return None
     head = text[:_META_HEAD_BYTES]
-    if _META_STRICT[0]:
+    _ctx = _CUR_NET_CTX.get()
+    if (_ctx.meta_strict if _ctx is not None else _META_STRICT[0]):
         head = _mask_non_markup(head)
     for m in _META_TAG_RE.finditer(head):
         tag = m.group(0)
@@ -261,7 +435,7 @@ def _meta_refresh_target(
     return None
 
 
-def _resolve_checked(host: str, port: int) -> list:
+def _resolve_checked(host: str, port: int, *, ctx: _LadderNetCtx | None = None) -> list:
     """getaddrinfo answers for ``host:port``, refusing a poisoned answer set.
 
     Bug 27: the URL-literal guard never sees a hostname's ADDRESS, so a
@@ -275,32 +449,53 @@ def _resolve_checked(host: str, port: int) -> list:
     never reaches the wire. gaierror (NXDOMAIN and friends) propagates as
     the transport failure it is.
 
-    With ``dns_cache_ttl_s`` set, a vetted answer set is reused for that
-    long: only answers that already passed the check are cached, and the
-    dial still uses exactly the returned set, so the guard's guarantee is
-    unchanged -- it just stops paying a resolver round trip per dial (tier 1
-    resolves on EVERY request to pin libcurl).
+    When called inside a Ladder fetch (``ctx`` or ``_CUR_NET_CTX``), caching
+    and egress policy are strictly scoped to that Ladder instance so separate
+    instances never contaminate one another.
     """
-    if _DNS_TTL[0] > 0:
-        hit = _DNS_CACHE.get((host, port))
+    if ctx is None:
+        ctx = _CUR_NET_CTX.get()
+    if ctx is not None:
+        dns_ttl = ctx.dns_ttl
+        dns_cache = ctx.dns_cache
+        dns_stale = ctx.dns_stale
+        dns_last = ctx.dns_last
+        dns_race = ctx.dns_race
+        dns_race_extra = ctx.dns_race_extra
+        host_addrs = ctx.host_addrs
+        preresolved = ctx.preresolved
+        allow_private = ctx.allow_private_networks
+    else:
+        dns_ttl = _DNS_TTL[0]
+        dns_cache = _DNS_CACHE
+        dns_stale = _DNS_STALE[0]
+        dns_last = _DNS_LAST
+        dns_race = _DNS_RACE[0]
+        dns_race_extra = _DNS_RACE_EXTRA
+        host_addrs = _HOST_ADDRS
+        preresolved = _PRERESOLVED
+        allow_private = True
+
+    if dns_ttl > 0:
+        hit = dns_cache.get((host, port))
         if hit is not None and hit[0] > time.monotonic():
             return hit[1]
-    pre = _PRERESOLVED.pop((host, port), None) if _PRERESOLVED else None
+    pre = preresolved.pop((host, port), None) if preresolved else None
     if pre is not None and pre[0] > time.monotonic():
         return pre[1]  # vetted moments ago by addrset_tier_memo's lookup
     try:
-        if _DNS_RACE[0]:
+        if dns_race:
             # dns_race: the configured servers asked directly, alongside the
             # OS resolver; the vetting below applies to whichever answers.
             from .dnsrace import resolve
 
-            infos = resolve(host, port, _DNS_RACE_EXTRA)
+            infos = resolve(host, port, dns_race_extra)
         else:
             infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     except (socket.gaierror, OSError):
         # dns_stale_if_error: a resolver that times out on a spotty link is
         # not an answer that the host moved -- dial the last vetted set.
-        last = _DNS_LAST.get((host, port)) if _DNS_STALE[0] else None
+        last = dns_last.get((host, port)) if dns_stale else None
         if last is None:
             raise
         return last
@@ -309,21 +504,21 @@ def _resolve_checked(host: str, port: int) -> list:
             ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
         except ValueError:
             continue  # unparseable answer -- the dial errors honestly anyway
-        why = _refused_ip(ip)
+        why = _refused_ip(ip, allow_private=allow_private)
         if why:
             raise TargetRefused(
                 f"target_refused: dns:{host} -> {why}")
-    if len(_HOST_ADDRS) >= _DNS_MAX:
-        _HOST_ADDRS.clear()
-    _HOST_ADDRS[host] = tuple(sorted({str(i[4][0]) for i in infos}))
-    if _DNS_TTL[0] > 0:
-        if len(_DNS_CACHE) >= _DNS_MAX:
-            _DNS_CACHE.clear()
-        _DNS_CACHE[(host, port)] = (time.monotonic() + _DNS_TTL[0], infos)
-    if _DNS_STALE[0]:
-        if len(_DNS_LAST) >= _DNS_MAX:
-            _DNS_LAST.clear()
-        _DNS_LAST[(host, port)] = infos
+    if len(host_addrs) >= _DNS_MAX:
+        host_addrs.clear()
+    host_addrs[host] = tuple(sorted({str(i[4][0]) for i in infos}))
+    if dns_ttl > 0:
+        if len(dns_cache) >= _DNS_MAX:
+            dns_cache.clear()
+        dns_cache[(host, port)] = (time.monotonic() + dns_ttl, infos)
+    if dns_stale:
+        if len(dns_last) >= _DNS_MAX:
+            dns_last.clear()
+        dns_last[(host, port)] = infos
     return infos
 
 
@@ -846,7 +1041,7 @@ def _aclose_stream_quietly(t: "asyncio.Future") -> None:
     asyncio.ensure_future(t.result().aclose())
 
 
-def _guarded_async_backend():
+def _guarded_async_backend(net_ctx: _LadderNetCtx | None = None):
     """httpcore's anyio backend with the refused-answer guard on the dial.
 
     Bug 27: a hostname's address exists only after resolution, so the
@@ -868,8 +1063,17 @@ def _guarded_async_backend():
         async def connect_tcp(self, host, port, timeout=None,
                               local_address=None, socket_options=None):
             import anyio
-            infos = await anyio.to_thread.run_sync(
-                lambda: _resolve_checked(host, port))
+
+            def _resolve_in_ctx():
+                if net_ctx is not None:
+                    tok = _CUR_NET_CTX.set(net_ctx)
+                    try:
+                        return _resolve_checked(host, port)
+                    finally:
+                        _CUR_NET_CTX.reset(tok)
+                return _resolve_checked(host, port)
+
+            infos = await anyio.to_thread.run_sync(_resolve_in_ctx)
             try:
                 infos = _live_infos(host, infos)
             except TransientError as exc:
@@ -938,12 +1142,12 @@ class _GuardedTransport(httpx.AsyncHTTPTransport):
     httpx/httpcore upgrade that reshapes the pool fails there loudly.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, net_ctx: _LadderNetCtx | None = None, **kwargs):
         import httpcore
         super().__init__(*args, **kwargs)
         pool = getattr(self, "_pool", None)
         if isinstance(pool, httpcore.AsyncConnectionPool):
-            pool._network_backend = _guarded_async_backend()
+            pool._network_backend = _guarded_async_backend(net_ctx=net_ctx)
 
 _RENDER_COULD_HELP = (
     "<script",
@@ -1129,11 +1333,29 @@ class Ladder:
         self._inflight: dict[tuple, asyncio.Future] = {}
         #: Background refreshes (serp_swr_s), held against GC; cancelled on close.
         self._bg: set[asyncio.Task] = set()
-        _DNS_TTL[0] = float(self.s.dns_cache_ttl_s)
-        _DNS_STALE[0] = bool(self.s.dns_stale_if_error)
-        _DNS_RACE[0] = bool(getattr(self.s, "dns_race", False))
-        _DNS_RACE_EXTRA[:] = [x.strip() for x in str(getattr(self.s, "dns_race_servers", "")).split(",")
-                              if x.strip()]
+        race_extra = [x.strip() for x in str(getattr(self.s, "dns_race_servers", "")).split(",")
+                      if x.strip()]
+        sidecar_ports = frozenset(
+            p for p in (
+                getattr(self.s, "sidecar_port", 0),
+                getattr(self.s, "sidecar_challenge_port", 0),
+                getattr(self.s, "sidecar_engine_port", 0),
+            ) if isinstance(p, int) and p > 0
+        )
+        self._net_ctx = _LadderNetCtx(
+            dns_ttl=float(self.s.dns_cache_ttl_s),
+            dns_stale=bool(self.s.dns_stale_if_error),
+            dns_race=bool(getattr(self.s, "dns_race", False)),
+            dns_race_extra=race_extra,
+            meta_strict=bool(getattr(self.s, "meta_refresh_strict", False)),
+            allow_private_networks=bool(getattr(self.s, "allow_private_networks", True)),
+            sidecar_ports=sidecar_ports,
+        )
+        # Keep _DNS_RACE synced for direct unit tests that instantiate Ladder(dns_race=True)
+        # and then invoke _resolve_checked() directly without Ladder.fetch().
+        # Do NOT touch _DNS_TTL[0] here so direct unit calls stay isolated from Ladder defaults.
+        _DNS_RACE[0] = self._net_ctx.dns_race
+        _DNS_RACE_EXTRA[:] = race_extra
         _CONNECT_STAGGER[0] = max(0.0, float(self.s.connect_stagger_ms) / 1000.0)
         _DEAD_TTL[0] = max(0.0, float(getattr(self.s, "dead_ip_ttl_s", 0) or 0))
         _DEAD_HOST_ON[0] = bool(getattr(self.s, "dead_host_memo", False))
@@ -1144,7 +1366,6 @@ class Ladder:
         persona_mod._REFRESH[0] = bool(getattr(self.s, "persona_refresh", False))
         persona_mod._HOST_OS[0] = bool(getattr(self.s, "persona_host_os", False))
         pdf_mod._FAST[0] = bool(getattr(self.s, "pdf_fast_extract", False))
-        _META_STRICT[0] = bool(getattr(self.s, "meta_refresh_strict", False))
         charset_mod._ON[0] = bool(getattr(self.s, "charset_detect", False))
         _sc._ENGINE_ENV["SE_CHARSET_DETECT"] = "1" if charset_mod._ON[0] else ""
         _sc._ENGINE_ENV["SE_TLS_IMPERSONATE"] = (
@@ -1178,11 +1399,11 @@ class Ladder:
         if _DEAD_TTL[0] > 0 and getattr(self.s, "dead_ip_persist", False):
             _DEAD_PATH[0] = Path(self.s.state_dir) / "dead_ips.json"
             _load_dead(_DEAD_PATH[0])
-        if _DNS_TTL[0] <= 0:
-            _DNS_CACHE.clear()
         #: tier1_pool: curl_cffi Sessions, one per (worker thread, target).
         self._cffi_local = threading.local()
         self._cffi_sessions: list = []
+        #: tier1_async: shared AsyncSessions, one per impersonation target.
+        self._async_cffi: dict[str, Any] = {}
         #: offloop_imports: the first-use imports, already running on a
         #: worker thread while the process builds the rest and fans out.
         self._preimport = (self._pool.submit(_first_use_imports)
@@ -1339,6 +1560,7 @@ class Ladder:
             # of bug 103 from the other side).
             raise RuntimeError("Ladder is closed")
         tok = _FETCH_SESSION.set(session or _FETCH_SESSION.get() or self.session_id)
+        net_tok = _CUR_NET_CTX.set(self._net_ctx)
         try:
             # A host with a seeded session is never coalesced: each request
             # under a login jar may rotate it (docs/SESSIONS.md 3.5), and
@@ -1390,6 +1612,7 @@ class Ladder:
                 fut.set_result(res)
             return res
         finally:
+            _CUR_NET_CTX.reset(net_tok)
             _FETCH_SESSION.reset(tok)
 
     async def _fetch(
@@ -1432,37 +1655,52 @@ class Ladder:
         dom = domain_of(url)
         ceiling = self.s.max_tier if max_tier is None else min(max_tier, self.s.max_tier)
 
+        cached_row: tuple[Any, float] | None = None
         if use_cache:
             # Rendered requests cache under their own variant: a cheap-tier
             # body (e.g. an Amazon shell read_page returned) must never answer
             # read_page_rendered -- the caller paid for browser fidelity and
             # getting the shell back from cache both lies about the stamp and
             # invites the model to retry the same doomed call.
-            hit = self.cache.get(url, variant=self._cache_variant(rendered))
-            if hit:
-                return FetchResult(**{**hit, "from_cache": True, "via": "cache"})
+            variant = self._cache_variant(rendered)
             swr = SERP_SWR.get()
-            if swr > 0:
-                stale = self.cache.get(url, variant=self._cache_variant(rendered), stale_for=swr)
-                if stale:
-                    # Stale-while-revalidate (search fetches only): the
-                    # expired SERP answers now; a background refetch -- same
-                    # tenant, same knobs, via the singleflight path so a
-                    # burst refreshes once -- replaces it for the next ask.
-                    self._bump("cache_stale_served")
+            max_window = self.cache.ttl_s + max(
+                swr if swr > 0 else 0.0,
+                self.s.revalidate_max_age_s if self.s.revalidate_cache else 0.0,
+            )
+            get_age = getattr(self.cache, "get_with_age", None)
+            if callable(get_age):
+                cached_row = get_age(url, variant=variant, max_age=max_window)
+                if cached_row is not None and cached_row[1] <= self.cache.ttl_s:
+                    return FetchResult(**{**cached_row[0], "from_cache": True, "via": "cache"})
+                if cached_row is not None and swr > 0 and cached_row[1] <= self.cache.ttl_s + swr:
+                    stale = cached_row[0]
+                else:
+                    stale = None
+            else:
+                hit = self.cache.get(url, variant=variant)
+                if hit:
+                    return FetchResult(**{**hit, "from_cache": True, "via": "cache"})
+                stale = (self.cache.get(url, variant=variant, stale_for=swr) if swr > 0 else None)
+            if stale:
+                # Stale-while-revalidate (search fetches only): the
+                # expired SERP answers now; a background refetch -- same
+                # tenant, same knobs, via the singleflight path so a
+                # burst refreshes once -- replaces it for the next ask.
+                self._bump("cache_stale_served")
 
-                    async def refresh() -> None:
-                        # A normal cached fetch with SWR off in this task's
-                        # context: the fresh read misses (expired), the climb
-                        # runs, and the success path writes the cache.
-                        SERP_SWR.set(0.0)
-                        await self.fetch(url, max_tier=max_tier, force_tier=force_tier,
-                                         referer=referer, rendered=rendered)
+                async def refresh() -> None:
+                    # A normal cached fetch with SWR off in this task's
+                    # context: the fresh read misses (expired), the climb
+                    # runs, and the success path writes the cache.
+                    SERP_SWR.set(0.0)
+                    await self.fetch(url, max_tier=max_tier, force_tier=force_tier,
+                                     referer=referer, rendered=rendered)
 
-                    t = asyncio.ensure_future(refresh())
-                    self._bg.add(t)
-                    t.add_done_callback(self._bg_done)
-                    return FetchResult(**{**stale, "from_cache": True, "via": "cache-stale"})
+                t = asyncio.ensure_future(refresh())
+                self._bg.add(t)
+                t.add_done_callback(self._bg_done)
+                return FetchResult(**{**stale, "from_cache": True, "via": "cache-stale"})
 
         if (self.s.robots_skip_apis and self.s.robots_policy != "enforce"
                 and dom in API_RATES):
@@ -1477,8 +1715,13 @@ class Ladder:
         cond_stale = None
         cond_tok = None
         if use_cache and self.s.revalidate_cache:
-            old = self.cache.get(url, variant=self._cache_variant(rendered),
-                                 stale_for=self.s.revalidate_max_age_s)
+            if cached_row is not None and cached_row[1] <= self.cache.ttl_s + self.s.revalidate_max_age_s:
+                old = cached_row[0]
+            elif getattr(self.cache, "get_with_age", None) is None:
+                old = self.cache.get(url, variant=self._cache_variant(rendered),
+                                     stale_for=self.s.revalidate_max_age_s)
+            else:
+                old = None
             if old and (old.get("etag") or old.get("last_modified")):
                 cond = {}
                 if old.get("etag"):
@@ -1571,7 +1814,7 @@ class Ladder:
             # browser because the cheap tiers drew a wall -- but a challenge
             # cookie banked since is exactly what makes tier 1 pass. Without
             # this the cookie was only ever replayed on the 1-in-12 probe.
-            banked = self.clearance.get(dom)
+            banked = self._clearance_get(dom)
             if banked is not None and banked.has_challenge_cookie():
                 start = 1
                 clearance_replayed = True
@@ -1940,7 +2183,7 @@ class Ladder:
                     # 1 one chance to replay it (clearance_start_tier) -- a
                     # tier-1 request costs a fraction of a render. A host that
                     # refused that replay in this very climb is learned.
-                    banked = self.clearance.get(dom) if self.clearance.enabled else None
+                    banked = self._clearance_get(dom) if self.clearance.enabled else None
                     replay_open = (banked is not None and banked.has_challenge_cookie()
                                    and getattr(self.s, "clearance_start_tier", False)
                                    and not clearance_replayed and not memo_opener)
@@ -2105,7 +2348,7 @@ class Ladder:
                     # (bug 143): one banked meanwhile by another caller's
                     # rescue is not the one that drew the 403. (And with
                     # clearance_skip_tier0, tier 0 replayed nothing at all.)
-                    self.clearance.drop(dom, older_than=attempt_started)
+                    self._clearance_drop(dom, older_than=attempt_started)
                 if (wall_snap is None and getattr(self.s, "wall_refund", False)
                         and hasattr(self.limiter, "snapshot")):
                     wall_snap = self.limiter.snapshot(dom)
@@ -2196,6 +2439,18 @@ class Ladder:
                 # round trip, no tier-1 permit.
                 escalations.append("tier1:skipped_js_shell")
                 tier = 1
+
+            if (
+                200 <= status < 300
+                and not verdict.blocked
+                and verdict.reason.startswith("not_html:")
+                and verdict.reason not in _PDF_REASONS
+            ):
+                # A 2xx binary asset (image, video, zip, etc.) is the same
+                # binary at tier 1 and tier 2 -- stop instead of downloading
+                # up to 32 MiB three times.
+                escalations.append(f"tier{tier}:{verdict.reason}")
+                break
 
             if (
                 tier == 0
@@ -2291,21 +2546,41 @@ class Ladder:
 
     async def close(self) -> None:
         self._closed = True
-        for t in list(getattr(self, "_bg", ())):
+        bg = list(getattr(self, "_bg", ()))
+        for t in bg:
             t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
         # Write-behind puts are already on a thread: let them land before
         # the cache connection closes under them.
         writes = list(getattr(self, "_writes", ()))
         if writes:
             await asyncio.gather(*writes, return_exceptions=True)
-        self._pool.shutdown(wait=False)
+        # Wait briefly for in-flight tier-1/PDF executor threads to exit before
+        # closing native curl_cffi handles (closing an active curl_easy handle
+        # from another thread is a C-level use-after-free / segfault).
+        pool_drained = False
+        try:
+            await asyncio.wait_for(asyncio.to_thread(self._pool.shutdown, True), timeout=3.0)
+            pool_drained = True
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+            self._pool.shutdown(wait=False)
         sessions = getattr(self, "_cffi_sessions", [])
-        for sess in sessions:
-            try:
-                sess.close()
-            except Exception:  # noqa: BLE001 -- closing a keep-alive is best effort
-                pass
+        if pool_drained:
+            for sess in sessions:
+                try:
+                    sess.close()
+                except Exception:  # noqa: BLE001 -- closing a keep-alive is best effort
+                    pass
         sessions.clear()
+        async_cffi = getattr(self, "_async_cffi", None)
+        if async_cffi:
+            for sess in list(async_cffi.values()):
+                try:
+                    await sess.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            async_cffi.clear()
         close_robots = getattr(self.robots, "close", None)
         if close_robots:
             close_robots()
@@ -2342,14 +2617,14 @@ class Ladder:
     def _addrset_learn(self, url: str, res) -> None:
         """addrset_tier_memo: tally, per exact address set, hosts whose tier-0
         GET was refused (403/429) and tier 1 served vs hosts tier 0 served."""
-        key = _HOST_ADDRS.get(urlsplit(url).hostname or "")
+        host = urlsplit(url).hostname or ""
+        key = self._net_ctx.host_addrs.get(host) or _HOST_ADDRS.get(host)
         if not key:
             return
         memo = self.__dict__.setdefault("_addrsets", {})
         if len(memo) >= 1024:
             memo.clear()
         tally = memo.setdefault(key, [set(), set()])
-        host = urlsplit(url).hostname or ""
         if res.tier == 1 and any(e in ("tier0:http_403", "tier0:http_429", "tier0:http_429_challenge")
                                  for e in res.escalations):
             tally[0].add(host)
@@ -2371,17 +2646,21 @@ class Ladder:
             return 0  # its own history rules
         parts = urlsplit(url)
         host = parts.hostname or ""
-        key = _HOST_ADDRS.get(host)
+        key = self._net_ctx.host_addrs.get(host) or _HOST_ADDRS.get(host)
         if key is None:
             port = parts.port or (443 if parts.scheme == "https" else 80)
             try:
-                infos = await asyncio.to_thread(_resolve_checked, host, port)
+                tok = _CUR_NET_CTX.set(self._net_ctx)
+                try:
+                    infos = await asyncio.to_thread(_resolve_checked, host, port)
+                finally:
+                    _CUR_NET_CTX.reset(tok)
             except Exception:  # noqa: BLE001 -- the dial reports it honestly
                 return 0
-            if len(_PRERESOLVED) >= 64:
-                _PRERESOLVED.clear()
-            _PRERESOLVED[(host, port)] = (time.monotonic() + 10.0, infos)
-            key = _HOST_ADDRS.get(host)
+            if len(self._net_ctx.preresolved) >= 64:
+                self._net_ctx.preresolved.clear()
+            self._net_ctx.preresolved[(host, port)] = (time.monotonic() + 10.0, infos)
+            key = self._net_ctx.host_addrs.get(host)
         tally = memo.get(key) if key else None
         if tally and len(tally[0] - {host}) >= 2 and not tally[1]:
             self._bump("addrset_tier1")
@@ -2411,6 +2690,7 @@ class Ladder:
         if not getattr(self.s, "cache_write_behind", False):
             self.cache.put(url, value, variant=variant, tier=tier)
             return
+        self.cache.stage_pending(url, value, variant=variant)
         writes = self.__dict__.setdefault("_writes", set())
         t = asyncio.ensure_future(
             asyncio.to_thread(self.cache.put, url, value, variant, tier))
@@ -2670,8 +2950,12 @@ class Ladder:
                 # it judges the address. Waiting cannot produce a session.
                 self._bump("warm_pool_hard_host")
                 return None
-            counts = pool.status().get("counts") or {}
-            held = int(counts.get("ready", 0) or 0) + int(counts.get("leased", 0) or 0)
+            active_fn = getattr(pool, "active_count", None)
+            if callable(active_fn):
+                held = int(active_fn())
+            else:
+                counts = pool.status().get("counts") or {}
+                held = int(counts.get("ready", 0) or 0) + int(counts.get("leased", 0) or 0)
         except Exception:  # noqa: BLE001 -- a status read never fails a fetch
             return None
         if held <= 0:
@@ -2838,7 +3122,7 @@ class Ladder:
                 # One inline jar read, no background settle: the lease ends
                 # with this call and the pool may close that browser.
                 if await self._capture_clearance(dom, lease.client, phase="first") == "banked":
-                    banked = self.clearance.get(dom)
+                    banked = self._clearance_get(dom)
                     replayable = banked is not None and banked.has_challenge_cookie()
             listed = getattr(pool, "needs", None)
             if replayable and listed is not None and listed(dom):
@@ -2921,6 +3205,33 @@ class Ladder:
             request_timeout_s=self.s.tier2_timeout_s,
         )
 
+    async def _check_hop_hook(self, request: httpx.Request) -> None:
+        """Enforce target egress policy on every Tier-0 hop, including redirects
+        and proxied requests where _GuardedTransport does not dial directly."""
+        url_str = str(request.url)
+        why = _refused_target(
+            url_str,
+            allow_private=self._net_ctx.allow_private_networks,
+            sidecar_ports=self._net_ctx.sidecar_ports,
+        )
+        if why:
+            raise TargetRefused(f"target_refused: {why} ({url_str[:120]})")
+        # When proxied with strict egress (allow_private_networks=False), still
+        # vet hostname DNS answers locally so a redirect to an internal hostname
+        # cannot pivot through the proxy into RFC1918/loopback/metadata.
+        if self.s.proxy and not self._net_ctx.allow_private_networks:
+            host = request.url.host
+            port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            if host:
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    tok = _CUR_NET_CTX.set(self._net_ctx)
+                    try:
+                        await asyncio.to_thread(_resolve_checked, host, port)
+                    finally:
+                        _CUR_NET_CTX.reset(tok)
+
     def _build_client(self, *, http2: bool) -> httpx.AsyncClient:
         timeout: float | httpx.Timeout = self.s.tier0_timeout_s
         if self.s.connect_timeout_s > 0 or self.s.read_stall_s > 0:
@@ -2936,11 +3247,13 @@ class Ladder:
             transport=_GuardedTransport(
                 http2=http2, proxy=self.s.proxy or None,
                 retries=max(0, int(self.s.connect_retries)),
-                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20,
-                                    keepalive_expiry=self.s.http_keepalive_s)),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=64,
+                                    keepalive_expiry=self.s.http_keepalive_s),
+                net_ctx=self._net_ctx),
             follow_redirects=True,
             max_redirects=self.s.max_redirects,
             timeout=timeout,
+            event_hooks={"request": [self._check_hop_hook]},
         )
 
     async def _hedge_client(self) -> httpx.AsyncClient:
@@ -2966,11 +3279,13 @@ class Ladder:
             self._http = httpx.AsyncClient(
                 transport=_GuardedTransport(
                     http2=True, proxy=self.s.proxy or None,
-                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=20,
-                                        keepalive_expiry=self.s.http_keepalive_s)),
+                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=64,
+                                        keepalive_expiry=self.s.http_keepalive_s),
+                    net_ctx=self._net_ctx),
                 follow_redirects=True,
                 max_redirects=self.s.max_redirects,
                 timeout=self.s.tier0_timeout_s,
+                event_hooks={"request": [self._check_hop_hook]},
             )
         return self._http
 
@@ -2984,8 +3299,15 @@ class Ladder:
         caller deserves to know exactly which step refused.
         """
         try:
-            data = self._pdf_raw.pop(url, None)
+            tenant = _FETCH_SESSION.get() or self.session_id
+            data = self._pdf_raw.pop((tenant, url), None)
+            if data is None:
+                data = self._pdf_raw.pop(url, None)
             if data is not None:
+                # Drop any alias key pointing to the same bytes object so up to
+                # 25 MiB does not stay pinned under the pre-redirect URL.
+                for k in [k for k, v in self._pdf_raw.items() if v is data]:
+                    self._pdf_raw.pop(k, None)
                 self._bump("pdf_bytes_reused")
             else:
                 data = await self._fetch_bytes(url)
@@ -3003,9 +3325,16 @@ class Ladder:
             # the file -- feeding it to pypdf would only confuse the error.
             return None, "pdf_text:not_pdf_bytes"
         try:
-            text, used, total = await asyncio.get_running_loop().run_in_executor(
-                self._pool, pdf_mod.extract_text, data, self.s.pdf_max_pages,
-                PDF_CHAR_BUDGET.get())
+            if (getattr(self.s, "pdf_process_isolation", False)
+                    and pdf_mod.extract_text is pdf_mod._ORIG_EXTRACT_TEXT):
+                text, used, total = await pdf_mod.extract_text_isolated_async(
+                    data, self.s.pdf_max_pages, PDF_CHAR_BUDGET.get(),
+                    fast=bool(getattr(self.s, "pdf_fast_extract", False)),
+                )
+            else:
+                text, used, total = await asyncio.get_running_loop().run_in_executor(
+                    self._pool, pdf_mod.extract_text, data, self.s.pdf_max_pages,
+                    PDF_CHAR_BUDGET.get())
         except pdf_mod.PdfUnreadable:
             return None, "pdf_text:unreadable"
         if not text.strip():
@@ -3252,31 +3581,46 @@ class Ladder:
         try:
             r = await self._open_hedged(url, headers, self.s.tier0_timeout_s)
             try:
+                ct_hdr = (r.headers.get("content-type", "") or "").lower().split(";", 1)[0].strip()
+                if (200 <= r.status_code < 300
+                        and ct_hdr.startswith(("image/", "video/", "audio/", "font/",
+                                               "application/zip", "application/gzip",
+                                               "application/x-tar", "application/wasm"))):
+                    # Definite non-HTML/non-PDF binary: refuse at headers
+                    # without streaming up to 32 MiB into RAM.
+                    return r.status_code, dict(r.headers), "", r.headers.get("content-type", ""), str(r.url)
                 t_body = time.monotonic()
                 soft = BODY_SOFT_CAP.get()
                 n_cut = len(soft[1]) if soft is not None else 0
                 raw = await self._read_capped(r, self.s.max_body_bytes)
                 self._note_transfer(getattr(r, "num_bytes_downloaded", len(raw)),
                                     time.monotonic() - t_body)
+                is_pdf = pdf_mod.looks_like_pdf(raw)
                 if (getattr(self.s, "pdf_reuse_bytes", False)
                         and (soft is None or len(soft[1]) == n_cut)
                         and len(raw) <= self.s.pdf_max_bytes
-                        and pdf_mod.looks_like_pdf(raw)):
+                        and is_pdf):
                     # pdf_reuse_bytes: the whole file is in hand -- the
                     # extraction takes these bytes instead of downloading
                     # the PDF a second time (_fetch_bytes).
-                    self._pdf_raw[str(r.url)] = raw
-                    self._pdf_raw[url] = raw
+                    _pt = _FETCH_SESSION.get() or self.session_id
+                    self._pdf_raw[(_pt, str(r.url))] = raw
+                    self._pdf_raw[(_pt, url)] = raw
                     while len(self._pdf_raw) > 4:
                         self._pdf_raw.pop(next(iter(self._pdf_raw)))
-                # Match r.text's behavior on the cheap tiers: header charset
-                # wins, utf-8-lossy otherwise (a meta-only charset mojibakes
-                # here -- classify's guard refuses it and the climb reaches
-                # the engine tier whose meta prescan decodes; bug-23 shape).
-                # charset_detect (#214) adds BOM, the meta prescan and a
-                # detector here, so the page is read without the climb.
-                text = charset_mod.decode(raw, r.charset_encoding,
-                                          r.headers.get("content-type", ""))
+                # Skip lossy UTF-8 decoding of up to 25 MiB PDFs: classify()
+                # only needs the %PDF- magic prefix (or application/pdf ctype).
+                if is_pdf:
+                    text = "%PDF-"
+                else:
+                    # Match r.text's behavior on the cheap tiers: header charset
+                    # wins, utf-8-lossy otherwise (a meta-only charset mojibakes
+                    # here -- classify's guard refuses it and the climb reaches
+                    # the engine tier whose meta prescan decodes; bug-23 shape).
+                    # charset_detect (#214) adds BOM, the meta prescan and a
+                    # detector here, so the page is read without the climb.
+                    text = charset_mod.decode(raw, r.charset_encoding,
+                                              r.headers.get("content-type", ""))
                 # Bank any trust/clearance names this response set, so the
                 # next fetch on this host opens warm (trust-cookie jar). The
                 # request UA -- persona or clearance-pinned -- is what the
@@ -3329,6 +3673,9 @@ class Ladder:
             from curl_cffi import requests as cffi_requests
         except ImportError as exc:
             raise TransientError(f"tier1 unavailable: {exc}") from exc
+
+        if self.s.tier1_pool and getattr(self.s, "tier1_async", True):
+            return await self._tier1_async(url, referer=referer, session=session)
 
         def _blocking() -> tuple[int, dict, str, str, str]:
             cap = self.s.max_body_bytes
@@ -3459,6 +3806,12 @@ class Ladder:
                             self._bump("session_rotated")
                             self.sessions.request_writeback(session)
                     ct = r.headers.get("content-type", "")
+                    ct_low = ct.lower().split(";", 1)[0].strip()
+                    if (200 <= r.status_code < 300
+                            and ct_low.startswith(("image/", "video/", "audio/", "font/",
+                                                   "application/zip", "application/gzip",
+                                                   "application/x-tar", "application/wasm"))):
+                        return r.status_code, dict(r.headers), "", ct, str(r.url)
                     # Same cap contract as tier 0, on the decoded stream: the
                     # wire-length pre-check is only valid unencoded (compressed
                     # bodies DECODE larger, so the streamed total owns those).
@@ -3477,7 +3830,20 @@ class Ladder:
                             raise TransientError(
                                 f"too_large: decoded body exceeds cap {cap}")
                         chunks.append(chunk)
-                    text = charset_mod.decode(b"".join(chunks), _header_charset(ct), ct)
+                    raw = b"".join(chunks)
+                    if pdf_mod.looks_like_pdf(raw):
+                        if getattr(self.s, "pdf_reuse_bytes", False) and len(raw) <= self.s.pdf_max_bytes:
+                            # Tier-1 WAF-protected PDFs can now extract directly
+                            # from the bytes already fetched instead of failing
+                            # on a Tier-0 refetch.
+                            _pt = _FETCH_SESSION.get() or self.session_id
+                            self._pdf_raw[(_pt, str(r.url))] = raw
+                            self._pdf_raw[(_pt, doc_url)] = raw
+                            while len(self._pdf_raw) > 4:
+                                self._pdf_raw.pop(next(iter(self._pdf_raw)))
+                        text = "%PDF-"
+                    else:
+                        text = charset_mod.decode(raw, _header_charset(ct), ct)
                     return (
                         r.status_code,
                         dict(r.headers),
@@ -3508,7 +3874,10 @@ class Ladder:
                 f"{_META_REFRESH_MAX_HOPS} hops ({url[:100]})")
 
         try:
-            return await asyncio.get_running_loop().run_in_executor(self._pool, _blocking)
+            ctx_copy = contextvars.copy_context()
+            return await asyncio.get_running_loop().run_in_executor(
+                self._pool, ctx_copy.run, _blocking
+            )
         except TransientError:
             raise
         except Exception as exc:
@@ -3525,6 +3894,199 @@ class Ladder:
             # in-family for callers, outside the tier loop's retry/climb
             # net. (The keyword-matching if/else here used to raise the
             # identical TransientError from BOTH branches -- bug 35.)
+            if isinstance(exc, OSError):
+                raise TransientError(f"tier1 {name}: {exc}") from exc
+            raise SearchioError(f"tier1 {name}: {exc}") from exc
+
+    async def _tier1_async(self, url: str, *, referer: str = "",
+                           session: SiteSession | None = None) -> tuple[int, dict, str, str, str]:
+        """Native async Tier-1 via shared curl_cffi.AsyncSession pools (1 per
+        impersonation target). Preserves identical BoringSSL JA4/HTTP2
+        fingerprints, per-hop SSRF/cookie/header isolation, and bounded
+        CURLOPT_RESOLVE eviction while enabling true HTTP/2 multiplexing and
+        sub-millisecond task cancellation."""
+        from curl_cffi.curl import CURL_WRITEFUNC_ERROR
+
+        cap = self.s.max_body_bytes
+        jar = _HopCookies()
+        async_cffi = self.__dict__.setdefault("_async_cffi", {})
+        max_clients = max(24, int(getattr(self.s, "global_concurrency", 24) or 24))
+
+        def _session_for(target: str):
+            sess = async_cffi.get(target)
+            if sess is None:
+                sess = async_cffi[target] = _make_async_cffi_session(target, max_clients)
+            return sess
+
+        async def fetch_doc(doc_url: str, doc_ref: str) -> tuple[int, dict, str, str, str]:
+            dom = domain_of(doc_url)
+            p = persona_mod.for_domain(dom, session=self.session_id)
+            hdrs = persona_mod.safari_headers_fix(p, p.headers(referer=doc_ref))
+            persona_ua = hdrs.get("User-Agent", "")
+            hdrs.pop("User-Agent", None)
+            hdrs.pop("sec-ch-ua", None)
+            if session is not None and self.sessions.attachable(session, doc_url):
+                hdrs = self._session_headers(session, hdrs, doc_url)
+            else:
+                hdrs = self._clearance_headers(dom, hdrs, doc_url)
+            current = doc_url
+            r = None
+            raw = b""
+            for _hop in range(self.s.max_redirects + 1):
+                why = _refused_target(current)
+                if why:
+                    raise TargetRefused(f"target_refused: {why} ({current[:120]})")
+                cur_parts = urlsplit(current)
+                hop_cookies = jar.for_host(cur_parts.hostname or "", cur_parts.scheme)
+                hop_hdrs = _hop_headers(hdrs, doc_url, current)
+                target = persona_mod.impersonate_for_ua(
+                    hop_hdrs.get("User-Agent", ""), p.impersonate
+                )
+                resolve_opts = await asyncio.to_thread(
+                    _resolve_pin,
+                    cur_parts.hostname or "",
+                    cur_parts.port or (443 if cur_parts.scheme == "https" else 80),
+                )
+                sess = _session_for(target)
+                pinned_opts = _with_resolve_eviction(sess._searchio_resolve_pins, resolve_opts)
+                timeout_val = (
+                    (min(self.s.tier1_connect_timeout_s, self.s.tier1_timeout_s),
+                     self.s.tier1_timeout_s)
+                    if self.s.tier1_connect_timeout_s > 0
+                    else self.s.tier1_timeout_s
+                )
+                tok = _CUR_CURL_OPTIONS.set(pinned_opts)
+                try:
+                    r = await sess.get(
+                        current,
+                        headers=hop_hdrs,
+                        impersonate=target,
+                        timeout=timeout_val,
+                        allow_redirects=False,
+                        cookies=hop_cookies or None,
+                        proxies={"http": self.s.proxy, "https": self.s.proxy} if self.s.proxy else None,
+                        stream=True,
+                        discard_cookies=True,
+                    )
+                finally:
+                    _CUR_CURL_OPTIONS.reset(tok)
+
+                stream_completed = False
+                try:
+                    if r.status_code in _REDIRECT_STATUSES and r.headers.get("location"):
+                        try:
+                            for sc_hdr in r.headers.get_list("set-cookie"):
+                                jar.set_cookie(sc_hdr, cur_parts.hostname or "")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        current = urljoin(current, r.headers["location"])
+                        continue
+
+                    try:
+                        for sc_hdr in r.headers.get_list("set-cookie"):
+                            jar.set_cookie(sc_hdr, cur_parts.hostname or "")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    resp_url = str(r.url)
+                    resp_status = r.status_code
+                    resp_headers = dict(r.headers)
+                    resp_set_cookies = r.headers.get_list("set-cookie")
+                    ct = r.headers.get("content-type", "")
+                    ct_low = ct.lower().split(";", 1)[0].strip()
+
+                    # Header-phase binary short-circuit: abort before downloading
+                    # multi-MB images/media/archives.
+                    if (200 <= resp_status < 300
+                            and ct_low.startswith(("image/", "video/", "audio/", "font/",
+                                                   "application/zip", "application/gzip",
+                                                   "application/x-tar", "application/wasm"))):
+                        self._harvest_trust(resp_url, jar, hdrs.get("User-Agent") or persona_ua)
+                        if session is not None and self.sessions.attachable(session, resp_url):
+                            fin = urlsplit(resp_url)
+                            if self.sessions.apply_response(
+                                    session, resp_set_cookies,
+                                    fin.hostname or "", fin.scheme):
+                                self._bump("session_rotated")
+                                self.sessions.request_writeback(session)
+                        return resp_status, resp_headers, "", ct, resp_url
+
+                    ce = r.headers.get("content-encoding", "").lower()
+                    cl = r.headers.get("content-length", "")
+                    if ce in ("", "identity") and cl.isdigit() and int(cl) > cap:
+                        raise TransientError(f"too_large: content-length {cl} exceeds cap {cap}")
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in r.aiter_content():
+                        total += len(chunk)
+                        if total > cap:
+                            raise TransientError(f"too_large: decoded body exceeds cap {cap}")
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    stream_completed = True
+                finally:
+                    # curl_cffi's Response.aclose() awaits astream_task to EOF,
+                    # which would download the whole 20+ MB binary body unless
+                    # we cancel astream_task on early abort.
+                    stask = getattr(r, "astream_task", None)
+                    if not stream_completed and stask is not None and not stask.done():
+                        stask.cancel()
+                    try:
+                        await r.aclose()
+                    except asyncio.CancelledError:
+                        if stream_completed:
+                            raise
+                    except Exception:
+                        pass
+                break
+            else:
+                raise TransientError(
+                    f"redirect_loop: exceeded {self.s.max_redirects} hops ({doc_url[:100]})"
+                )
+
+            self._harvest_trust(resp_url, jar, hdrs.get("User-Agent") or persona_ua)
+            if session is not None and self.sessions.attachable(session, resp_url):
+                fin = urlsplit(resp_url)
+                if self.sessions.apply_response(
+                        session, resp_set_cookies,
+                        fin.hostname or "", fin.scheme):
+                    self._bump("session_rotated")
+                    self.sessions.request_writeback(session)
+            if pdf_mod.looks_like_pdf(raw):
+                if getattr(self.s, "pdf_reuse_bytes", False) and len(raw) <= self.s.pdf_max_bytes:
+                    _pt = _FETCH_SESSION.get() or self.session_id
+                    self._pdf_raw[(_pt, resp_url)] = raw
+                    self._pdf_raw[(_pt, doc_url)] = raw
+                    while len(self._pdf_raw) > 4:
+                        self._pdf_raw.pop(next(iter(self._pdf_raw)))
+                text = "%PDF-"
+            else:
+                text = charset_mod.decode(raw, _header_charset(ct), ct)
+            return resp_status, resp_headers, text, ct, resp_url
+
+        try:
+            current = url
+            ref = referer
+            for _meta in range(_META_REFRESH_MAX_HOPS + 1):
+                out = await fetch_doc(current, ref)
+                target = _meta_refresh_target(out[0], out[3], out[2], out[4])
+                if not target:
+                    return out
+                why = _refused_target(target)
+                if why:
+                    raise TargetRefused(
+                        f"target_refused: meta refresh: {why} ({target[:120]})"
+                    )
+                ref = out[4]
+                current = target
+            raise TransientError(
+                f"redirect_loop: meta-refresh chain exceeded "
+                f"{_META_REFRESH_MAX_HOPS} hops ({url[:100]})"
+            )
+        except (TransientError, TargetRefused, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            name = type(exc).__name__
             if isinstance(exc, OSError):
                 raise TransientError(f"tier1 {name}: {exc}") from exc
             raise SearchioError(f"tier1 {name}: {exc}") from exc
@@ -3552,6 +4114,7 @@ class Ladder:
         sess = by_target.get(target)
         if sess is None:
             sess = by_target[target] = cffi_requests.Session()
+            sess._searchio_resolve_pins = OrderedDict()
             self._cffi_sessions.append(sess)
         chunks: list[bytes] = []
         state = {"total": 0, "over": False}
@@ -3568,7 +4131,9 @@ class Ladder:
         # 0.17); the session's own dict is merged into every request instead,
         # and this session belongs to this thread alone, so setting it per
         # request pins exactly this request's vetted DNS answers.
-        sess.curl_options = kw.pop("curl_options", None) or {}
+        sess.curl_options = _with_resolve_eviction(
+            sess._searchio_resolve_pins, kw.pop("curl_options", None) or {}
+        )
         try:
             r = sess.get(url, content_callback=sink, discard_cookies=True, **kw)
         except Exception:
@@ -3636,9 +4201,14 @@ class Ladder:
         except Exception:  # noqa: BLE001 -- a failed rung is a miss, never a failed fetch
             return None
         finally:
+            async def _close_render_tab() -> None:
+                try:
+                    await client.call("close_tab", {"tab_id": tab_id})
+                except Exception:  # noqa: BLE001
+                    pass
             try:
-                await client.call("close_tab", {"tab_id": tab_id})
-            except Exception:  # noqa: BLE001
+                await asyncio.shield(_close_render_tab())
+            except asyncio.CancelledError:
                 pass
         if not isinstance(res, dict) or self._sidecar_refused(res):
             return None
@@ -3685,14 +4255,19 @@ class Ladder:
                     self._bump("session_browser_inject_error")
             return await self._tier2_on_tab(client, url, tab_id)
         finally:
+            async def _cleanup_tab() -> None:
+                try:
+                    if injected is not None:
+                        await self._session_browser_writeback(injected, client)
+                except Exception:  # noqa: BLE001 -- write-back never fails a fetch
+                    self._bump("session_browser_writeback_error")
+                try:
+                    await client.call("close_tab", {"tab_id": tab_id})
+                except Exception:  # noqa: BLE001 -- cleanup never fails a fetch
+                    pass
             try:
-                if injected is not None:
-                    await self._session_browser_writeback(injected, client)
-            except Exception:  # noqa: BLE001 -- write-back never fails a fetch
-                self._bump("session_browser_writeback_error")
-            try:
-                await client.call("close_tab", {"tab_id": tab_id})
-            except Exception:  # noqa: BLE001 -- cleanup never fails a fetch
+                await asyncio.shield(_cleanup_tab())
+            except asyncio.CancelledError:
                 pass
 
     async def _session_browser_writeback(self, sess: SiteSession,
@@ -3762,8 +4337,9 @@ class Ladder:
                 raw = b""
             if raw:
                 self._bump("engine_binary_body")
+                _pt = _FETCH_SESSION.get() or self.session_id
                 for key in {url, str(res.get("url") or url)}:
-                    self._pdf_raw[key] = raw
+                    self._pdf_raw[(_pt, key)] = raw
                 while len(self._pdf_raw) > 4:
                     self._pdf_raw.pop(next(iter(self._pdf_raw)))
 
@@ -3876,7 +4452,7 @@ class Ladder:
         # cheap lower bound on the byte count -- encode only when it is
         # under the cap.)
         cap = self.s.max_body_bytes
-        if len(body) > cap or len(body.encode("utf-8", "surrogatepass")) > cap:
+        if len(body) > cap or (len(body) > cap // 4 and len(body.encode("utf-8", "surrogatepass")) > cap):
             raise TransientError(f"too_large: tier2 body exceeds cap {cap}")
         # The origin's content-type, when the backend reports it. Synthesizing
         # "text/html" unconditionally was bug 20: a PDF (or any binary) fetched
@@ -3993,6 +4569,37 @@ class Ladder:
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
+    def _clearance_tenant(self) -> str:
+        """Non-empty tenant scope when a fetch runs under an explicit session
+        different from this Ladder's default session_id."""
+        sess = _FETCH_SESSION.get() or ""
+        return sess if (sess and sess != self.session_id) else ""
+
+    def _clearance_get(self, domain: str):
+        t = self._clearance_tenant()
+        return self.clearance.get(domain, tenant=t) if t else self.clearance.get(domain)
+
+    def _clearance_put(self, domain: str, cookies: dict[str, str], ua: str = "", **kw) -> None:
+        t = self._clearance_tenant()
+        if t:
+            self.clearance.put(domain, cookies, ua, tenant=t, **kw)
+        else:
+            self.clearance.put(domain, cookies, ua, **kw)
+
+    def _clearance_drop(self, domain: str, *, older_than: float | None = None) -> None:
+        t = self._clearance_tenant()
+        if t:
+            self.clearance.drop(domain, older_than=older_than, tenant=t)
+        else:
+            self.clearance.drop(domain, older_than=older_than)
+
+    def _clearance_record_use(self, domain: str) -> None:
+        t = self._clearance_tenant()
+        if t:
+            self.clearance.record_use(domain, tenant=t)
+        else:
+            self.clearance.record_use(domain)
+
     def _tier0_withholds(self, dom: str, *, count: bool = False) -> bool:
         """clearance_skip_tier0: tier 0 presents httpx's TLS under a Chrome
         UA, so a challenge cookie replayed there is judged against the wrong
@@ -4001,7 +4608,7 @@ class Ladder:
         and the knob is on: tier 0 then neither sends nor discredits it."""
         if not getattr(self.s, "clearance_skip_tier0", False):
             return False
-        c = self.clearance.get(dom)
+        c = self._clearance_get(dom)
         if c is None or not c.has_challenge_cookie():
             return False
         if count:
@@ -4078,9 +4685,9 @@ class Ladder:
                 settled = True
             if cookies:
                 ua = await client.user_agent()
-                self.clearance.put(domain, cookies, ua,
-                                   expires=cookie_expiry(jar or [], domain),
-                                   scoped=parent_scoped(jar or [], domain))
+                self._clearance_put(domain, cookies, ua,
+                                    expires=cookie_expiry(jar or [], domain),
+                                    scoped=parent_scoped(jar or [], domain))
                 self._bump("clearance_captured")
                 if settled:
                     self._bump("clearance_capture_banked_after_settle")
@@ -4134,7 +4741,8 @@ class Ladder:
             # signal (bug 72). The https fetch after the usual redirect
             # gets it.
             return headers
-        c = self.clearance.get(domain)
+        tenant = self._clearance_tenant() if hasattr(self, "_clearance_tenant") else ""
+        c = self.clearance.get(domain, tenant=tenant) if tenant else self.clearance.get(domain)
         if not c:
             return headers
         headers = dict(headers)
@@ -4145,7 +4753,10 @@ class Ladder:
             # the persona's v="131" hints -- or no hints under the Safari
             # persona -- is the contradiction the pin exists to avoid.
             headers = persona_mod.pin_user_agent(headers, c.user_agent)
-        self.clearance.record_use(domain)
+        if tenant:
+            self.clearance.record_use(domain, tenant=tenant)
+        else:
+            self.clearance.record_use(domain)
         self._bump("clearance_used")
         return headers
 
@@ -4215,7 +4826,7 @@ class Ladder:
             if not new:
                 return
             dom = domain_of(url)
-            existing = self.clearance.get(dom)
+            existing = self._clearance_get(dom)
             if existing:
                 merged = {**existing.cookies, **new}
                 # A clearance-class name in the harvest means a UA-bound
@@ -4226,7 +4837,7 @@ class Ladder:
             else:
                 merged = new
                 row_ua = ua
-            self.clearance.put(dom, merged, row_ua)
+            self._clearance_put(dom, merged, row_ua)
             self._bump("trust_cookies_captured")
         except Exception:  # noqa: BLE001 -- bookkeeping never fails a fetch
             pass

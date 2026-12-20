@@ -53,13 +53,32 @@ def _environment_key(environ: Mapping[str, str]) -> bytes | None:
 
 
 def _vault_lock_path() -> Path:
-    """One initialization lock per OS account, shared by every state directory."""
+    """One initialization lock per OS account, stored in a private user dir
+    (never world-writable /tmp where another local user could pre-create or
+    symlink a predictable path)."""
     try:
         identity = f"{getpass.getuser()}|{Path.home()}"
     except Exception:  # noqa: BLE001 -- a locked-down account may have no home lookup
         identity = str(Path.home())
     digest = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()[:20]
-    return Path(tempfile.gettempdir()) / f"searchio-login-vault-{digest}.lock"
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".searchio")) / "searchio"
+    else:
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        base = (Path(xdg) / "searchio") if xdg else (Path.home() / ".searchio")
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(base, 0o700)
+    except OSError:
+        base = Path(tempfile.gettempdir()) / f"searchio-{digest}"
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(base, 0o700)
+            except OSError:
+                pass
+    return base / f"login-vault-{digest}.lock"
 
 
 def _decode_vault_key(encoded: str) -> bytes:

@@ -105,23 +105,32 @@ class DomainLimiter:
         """
         b = self._bucket(domain)
         async with b.lock:
-            while True:
-                b.refill()
-                if b.tokens >= 1.0:
-                    b.tokens -= 1.0
-                    return
-                deficit = 1.0 - b.tokens
-                wait = deficit / max(b.rate, FLOOR)
-                if max_wait is not None and wait > max_wait:
-                    from ..errors import Throttled
+            b.refill()
+            if b.tokens >= 1.0:
+                b.tokens -= 1.0
+                return
+            deficit = 1.0 - b.tokens
+            wait = deficit / max(b.rate, FLOOR)
+            if max_wait is not None and wait > max_wait:
+                from ..errors import Throttled
 
-                    raise Throttled(
-                        f"local_throttle: {domain} at {b.rate:.2f} rps would wait "
-                        f"{wait:.1f}s > {max_wait:.1f}s")
-                # Jitter breaks up the metronomic timing that makes automated
-                # traffic legible even when every individual request is clean.
-                wait *= 1.0 + random.uniform(-JITTER, JITTER)
-                await asyncio.sleep(max(wait, 0.01))
+                raise Throttled(
+                    f"local_throttle: {domain} at {b.rate:.2f} rps would wait "
+                    f"{wait:.1f}s > {max_wait:.1f}s")
+            # Reserve the token now and sleep OUTSIDE b.lock so concurrent
+            # callers see the true queued wait immediately (honouring max_wait)
+            # instead of piling up behind b.lock or spinning on negative jitter.
+            b.tokens -= 1.0
+        # Jitter breaks up the metronomic timing that makes automated
+        # traffic legible even when every individual request is clean.
+        jittered = max(wait * (1.0 + random.uniform(-JITTER, JITTER)), 0.01)
+        try:
+            await asyncio.sleep(jittered)
+        except asyncio.CancelledError:
+            async with b.lock:
+                b.refill()
+                b.tokens = min(float(b.burst), b.tokens + 1.0)
+            raise
 
     def record_success(self, domain: str) -> None:
         b = self._bucket(domain)
@@ -133,7 +142,7 @@ class DomainLimiter:
         # Surrender the burst allowance too. Backing off the refill rate while
         # three tokens are still in hand means the next three requests go out
         # immediately at full speed, which is precisely what just failed.
-        b.tokens = 0.0
+        b.tokens = min(b.tokens, 0.0)
         b.updated = time.monotonic()
 
     def snapshot(self, domain: str) -> tuple[float, float]:
@@ -175,7 +184,7 @@ class DomainLimiter:
             return
         b = self._bucket(domain)
         b.rate = max(FLOOR, float(rate))
-        b.tokens = 0.0
+        b.tokens = min(b.tokens, 0.0)
         b.updated = time.monotonic()
 
     def slot(self) -> asyncio.Semaphore:

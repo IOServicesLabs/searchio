@@ -248,6 +248,18 @@ class Settings(BaseSettings):
     # New sessions the maintainer warms side by side. Each is a Chromium
     # with a few tabs loading real sites, so this is CPU and bandwidth.
     warm_pool_parallel: int = 3
+    # Max simultaneous cold Chromium launches allowed by WarmPool._open().
+    warm_pool_max_cold_launches: int = 2
+    # Enterprise HTTP server controls (single-node zero-config when left empty/false):
+    # - server_api_key: require Authorization: Bearer <key> or X-API-Key: <key>
+    #   on non-health HTTP endpoints when set.
+    # - server_json_logs: emit structured JSON access/latency logs with request IDs.
+    # - state_backend / state_backend_url: seam for pluggable cluster state backends
+    #   ("sqlite" local default; future "redis" / "postgres" multi-worker backends).
+    server_api_key: str = ""
+    server_json_logs: bool = False
+    state_backend: str = "sqlite"
+    state_backend_url: str = ""
     # The background maintainer: creates sessions up to the target, re-warms
     # idle ones, retires old ones, reclaims leases a dead process left.
     warm_pool_auto: bool = True
@@ -346,6 +358,9 @@ class Settings(BaseSettings):
     # fast: one script sets every field (a 15-field form in under a second).
     # human: real typing and mouse movement per field, for guarded sites.
     forms_mode: str = "fast"
+    # Directory form screenshots are confined to when set (empty = allow any
+    # non-traversal image path for local CLI/dev use).
+    forms_screenshot_dir: str = ""
 
     # ── Site login (login.py, net/credstore.py) ──────────────────────────────
     # Scripted sign-in for the sites the user listed (`searchio login add`, or
@@ -431,8 +446,18 @@ class Settings(BaseSettings):
     # Tier 1 reuses a curl_cffi Session per worker thread and impersonation
     # target (keep-alive + TLS session reuse) instead of one-shot requests.
     tier1_pool: bool = True
-    # Checked DNS answers reused for this long; 0 = resolve every dial.
-    dns_cache_ttl_s: float = 0.0
+    # Tier 1 uses shared curl_cffi.requests.AsyncSession pools (1 per
+    # impersonation target, ~6 pools instead of ~240 thread-local pools),
+    # giving true HTTP/2 multiplexing, instant task cancellation, and bounded
+    # CURLOPT_RESOLVE eviction with identical JA4/Akamai fingerprints.
+    tier1_async: bool = True
+    # Checked DNS answers reused per Ladder instance for this long; 0 = resolve every dial.
+    dns_cache_ttl_s: float = 60.0
+    # Enterprise SSRF/egress control: True keeps loopback/RFC1918 allowed for
+    # local dev & intranet workflows; set False (SEARCHIO_ALLOW_PRIVATE_NETWORKS=false)
+    # in multi-tenant/untrusted deployments to block loopback, RFC1918, CGNAT
+    # (100.64/10), IPv6 ULA (fc00::/7), reserved/multicast, and local sidecars.
+    allow_private_networks: bool = True
     # Identical concurrent searches share one fan-out; identical concurrent
     # URL fetches share one ladder climb.
     singleflight: bool = True
@@ -501,9 +526,10 @@ class Settings(BaseSettings):
     # intent has more candidates than ``fanout`` slots (code, academic).
     latency_weight: float = 0.2
     # SERP bodies over 20 KB parse on a worker thread instead of the loop.
-    parse_offloop: bool = False
+    parse_offloop: bool = True
     # Cache writes run on a worker thread instead of committing on the
-    # event loop inside the fetch.
+    # event loop inside the fetch (opt-in for high-QPS servers; read-your-own-writes
+    # staged via Cache.stage_pending).
     cache_write_behind: bool = False
     # After a search, fetch the top-k result pages in the background so the
     # read that usually follows is a cache hit (A/B, 2 s think time: read
@@ -589,7 +615,7 @@ class Settings(BaseSettings):
     prefetch_extract: bool = True  # b76+b77 WIN (#161, re-test of #48 with trafilatura)
     # Extract pages of at least this many bytes on a worker thread, so one
     # large read does not stall every concurrent search (0 = inline).
-    read_offloop_bytes: int = 0
+    read_offloop_bytes: int = 32768
     # A breaker tripped by timeouts or by our own limiter's Throttled holds
     # this long instead of the wall cooldown (0 = the normal rule).
     transient_hold_s: float = 0.0
@@ -597,7 +623,7 @@ class Settings(BaseSettings):
     # provider still out has a latency EMA past that deadline.
     predictive_cut: bool = True
     # Find a page's <title> in its <head> alone (~3 ms saved on a 1 MB page).
-    fast_title: bool = False
+    fast_title: bool = True
     # Keep every read's Doc keyed by its body: re-reading an unchanged
     # (cached) page skips extraction.
     read_memo: bool = True  # b72+b75 WIN (#159, re-test of #53 with trafilatura)
@@ -774,7 +800,7 @@ class Settings(BaseSettings):
     blocked_read_memo_s: float = 300.0  # b69 WIN (#157)
     thin_read_memo_s: float = 300.0  # b71 WIN (#158)
     extract_no_comments: bool = False  # b78 NEUTRAL (#162)
-    extract_strip_scripts: bool = False  # b79 NEUTRAL (#163)
+    extract_strip_scripts: bool = True  # strips inline script/style noise before trafilatura prose pass
     #: Listing pages (cars, retail) keep their cards in schema.org JSON-LD or
     #: in per-card JSON attributes; prose extraction drops every one. Append
     #: them to the read as compact rows.
@@ -983,7 +1009,7 @@ class Settings(BaseSettings):
     #: open; cache_max_mb > 0 evicts oldest rows past that size.
     #: cache_compress TRADE: +0.27 ms per page [+0.18, +0.48] for 10,865 -> 2,822 KB on disk.
     #: Off; purge / cap not measured.
-    cache_compress: bool = False
+    cache_compress: bool = True
     cache_purge_on_open: bool = False
     cache_max_mb: int = 0
     #: #199 The swarm's read_page goes through Engine.read (lean reads,
@@ -1007,6 +1033,10 @@ class Settings(BaseSettings):
     #: WIN: three arXiv PDFs 691 -> 62 ms (-613 [-667, -562]), ligatures intact. Uses
     #: pypdfium2 only when it is installed.
     pdf_fast_extract: bool = True
+    #: Run PDF extraction in an isolated multi-core ProcessPoolExecutor so
+    #: native PDFium work scales across cores without serializing on one lock
+    #: and a native C crash cannot kill the host process.
+    pdf_process_isolation: bool = True
     #: #204 One engine render pass (page scripts run in the engine) is tried
     #: before the Chromium rescue on a JS-shell verdict.
     #: WIN on the fixture (client-rendered page answered 0/6 -> 6/6 in 231 ms with #205,

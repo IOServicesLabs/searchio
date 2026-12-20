@@ -16,10 +16,11 @@ returned addresses exactly as they vet ``getaddrinfo``'s.
 
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import os
 import random
-import select
+import selectors
 import socket
 import struct
 import sys
@@ -29,6 +30,13 @@ import time
 _SERVERS: list[str] | None = None
 _HOSTS: set[str] | None = None
 _LOCK = threading.Lock()
+# Bounded executor for OS getaddrinfo races so slow OS resolvers cannot spawn
+# hundreds/thousands of abandoned daemon OS threads under burst load.
+_OS_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=16, thread_name_prefix="searchio-dns"
+)
+# Per-(host, port) single-flight coalescing so concurrent lookups share one race.
+_INFLIGHT: dict[tuple[str, int], tuple[threading.Event, dict]] = {}
 #: The servers' port (tests point it at a local stub).
 _PORT = 53
 #: time.monotonic() of the last usable UDP answer: a configured remote
@@ -145,30 +153,45 @@ def _query(host: str) -> tuple[int, bytes]:
 
 
 def _skip_name(data: bytes, i: int) -> int:
+    n_data = len(data)
+    steps = 0
     while True:
+        if i < 0 or i >= n_data or steps > 128:
+            return -1
+        steps += 1
         n = data[i]
         if n == 0:
             return i + 1
         if n & 0xC0 == 0xC0:
-            return i + 2
+            return i + 2 if i + 1 < n_data else -1
+        if n & 0xC0:
+            return -1
         i += n + 1
 
 
 def parse_a(data: bytes, tid: int) -> list[str]:
     """IPv4 addresses in a DNS response with id ``tid`` (empty: none/unusable)."""
-    if len(data) < 12:
+    n_data = len(data)
+    if n_data < 12:
         return []
     rid, flags, qd, an = struct.unpack(">HHHH", data[:8])
     if rid != tid or not flags & 0x8000 or flags & 0x000F:  # not ours / not a reply / rcode != 0
         return []
     i = 12
     for _ in range(qd):
-        i = _skip_name(data, i) + 4
+        i = _skip_name(data, i)
+        if i < 0 or i + 4 > n_data:
+            return []
+        i += 4
     ips = []
     for _ in range(an):
         i = _skip_name(data, i)
+        if i < 0 or i + 10 > n_data:
+            return ips
         rtype, _cls, _ttl, rdlen = struct.unpack(">HHIH", data[i:i + 10])
         i += 10
+        if i + rdlen > n_data:
+            return ips
         if rtype == 1 and rdlen == 4:
             ips.append(socket.inet_ntoa(data[i:i + 4]))
         i += rdlen
@@ -185,6 +208,7 @@ def _udp_race(host: str, servers: list[str], deadline: float, done: threading.Ev
     socks = []
     origin: dict = {}
     servfail: set[str] = set()
+    sel = selectors.DefaultSelector()
     try:
         for srv in servers:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -193,41 +217,49 @@ def _udp_race(host: str, servers: list[str], deadline: float, done: threading.Ev
                 s.sendto(pkt, (srv, _PORT))
                 socks.append(s)
                 origin[s] = srv
+                sel.register(s, selectors.EVENT_READ)
             except OSError:
                 s.close()
-        live = list(socks)
-        while live and not done.is_set():
+        live = len(socks)
+        while live > 0 and not done.is_set():
             left = deadline - time.monotonic()
             if left <= 0:
                 break
-            ready, _, _ = select.select(live, [], [], min(left, 0.05))
-            for s in ready:
+            events = sel.select(min(left, 0.05))
+            for key, _mask in events:
+                s = key.fileobj
                 try:
-                    data, _ = s.recvfrom(4096)
+                    data, addr = s.recvfrom(4096)
                 except OSError:
-                    live.remove(s)
+                    sel.unregister(s)
+                    live -= 1
+                    continue
+                # Verify reply came from the queried resolver IP & port.
+                expected_srv = origin.get(s)
+                if addr and expected_srv and (addr[0] != expected_srv or addr[1] != _PORT):
                     continue
                 ips = parse_a(data, tid)
                 if ips:
                     LAST_UDP_OK[0] = time.monotonic()
                     return ips
                 rc = rcode_of(data, tid)
-                if origin.get(s) in trusted_nx and rc == 3:
+                if expected_srv in trusted_nx and rc == 3:
                     return None
-                if rc == 2 and origin.get(s) in trusted_servfail:
-                    servfail.add(origin[s])
+                if rc == 2 and expected_srv in trusted_servfail:
+                    servfail.add(expected_srv)
                     if servfail >= (trusted_servfail & set(origin.values())):
                         return False
-                live.remove(s)  # NXDOMAIN / empty: this server says no; the OS decides
+                sel.unregister(s)
+                live -= 1  # NXDOMAIN / empty: this server says no; the OS decides
         return []
     finally:
+        sel.close()
         for s in socks:
             s.close()
 
 
-def resolve(host: str, port: int, extra_servers: list[str] | None = None,
-            udp_timeout_s: float = 2.5) -> list:
-    """``getaddrinfo(host, port, 0, SOCK_STREAM)``-shaped answers, raced."""
+def _resolve_once(host: str, port: int, extra_servers: list[str] | None,
+                  udp_timeout_s: float) -> list:
     servers = system_servers() + [s for s in (extra_servers or []) if s]
     plain = (not servers or "." not in host.strip(".") or host.lower() in _hosts_names())
     if not plain:
@@ -248,7 +280,11 @@ def resolve(host: str, port: int, extra_servers: list[str] | None = None,
             box["err"] = exc
         done.set()
 
-    threading.Thread(target=os_lookup, daemon=True, name="searchio-dns").start()
+    try:
+        _OS_POOL.submit(os_lookup)
+    except RuntimeError:
+        # Interpreter shutdown fallback: run inline if pool is closed.
+        os_lookup()
     sysv = frozenset(system_servers())
     ips = _udp_race(host, list(dict.fromkeys(servers)), time.monotonic() + udp_timeout_s, done,
                     sysv if NX_FAST[0] else frozenset(),
@@ -256,11 +292,6 @@ def resolve(host: str, port: int, extra_servers: list[str] | None = None,
     if ips is False:
         if "os" in box:
             return box["os"]
-        # dns_servfail_fast: every one of the machine's own resolvers said
-        # SERVFAIL (a dead or DNSSEC-broken zone: gmane.org answers SERVFAIL
-        # in 16-1200 ms from both, the OS gives up only after 2-6 s with the
-        # same EAI_AGAIN) -- the OS asks those same servers, so its verdict
-        # is already known.
         raise socket.gaierror(socket.EAI_AGAIN, f"SERVFAIL: {host} (dns_servfail_fast)")
     if ips is None:
         if "os" in box:
@@ -273,3 +304,36 @@ def resolve(host: str, port: int, extra_servers: list[str] | None = None,
     if "os" in box:
         return box["os"]
     raise box["err"]
+
+
+def resolve(host: str, port: int, extra_servers: list[str] | None = None,
+            udp_timeout_s: float = 2.5) -> list:
+    """``getaddrinfo(host, port, 0, SOCK_STREAM)``-shaped answers, raced and
+    single-flight coalesced across concurrent callers for the same host."""
+    key = (host.lower(), int(port))
+    with _LOCK:
+        existing = _INFLIGHT.get(key)
+        if existing is None:
+            ev = threading.Event()
+            slot: dict = {}
+            _INFLIGHT[key] = (ev, slot)
+            leader = True
+        else:
+            ev, slot = existing
+            leader = False
+    if not leader:
+        ev.wait()
+        if "res" in slot:
+            return list(slot["res"])
+        raise slot["err"]
+    try:
+        res = _resolve_once(host, port, extra_servers, udp_timeout_s)
+        slot["res"] = res
+        return list(res)
+    except BaseException as exc:
+        slot["err"] = exc
+        raise
+    finally:
+        with _LOCK:
+            _INFLIGHT.pop(key, None)
+        ev.set()
