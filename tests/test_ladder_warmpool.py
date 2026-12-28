@@ -734,6 +734,22 @@ class TestClearedChallenge:
         finally:
             await lad.close()
 
+    async def test_a_cleared_403_over_an_item_not_found_stays_404(self, tmp_path):
+        reply = _served(403)
+        reply["html"] = (
+            '<script>window.__errorInfo__={"type":"ERROR_CODE_NO_ITEM"}</script>'
+            "<p>Sorry We can't find this Item. Please check your Item#.</p>"
+            + "<p>store navigation recommendations " * 180
+        )
+        client = ScriptedBrowser("ws-1", [reply], cookies=self.CLEARANCE)
+        lad = Ladder(_settings(tmp_path))
+        try:
+            status, *_ = await lad._tier2_on_tab(client, "https://shop.example/p/12345", "tab-1")
+            assert status == 404
+            assert lad.stats()["tiers"]["tier2_challenge_cleared"] == 1
+        finally:
+            await lad.close()
+
     @pytest.mark.parametrize("case", ["no_clearance", "no_integrity", "flagged", "thin", "off"])
     async def test_without_the_evidence_a_403_is_still_a_refusal(self, tmp_path, case):
         reply = _served(403)

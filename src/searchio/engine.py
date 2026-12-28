@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .config import Settings, get_settings
-from .errors import ConfigError, ProviderError
+from .errors import ConfigError, NotFound, ProviderError
 from .models import Doc, Item, Query, ResearchResult
 from .net.ladder import Ladder
 from .providers.base import ProviderContext
@@ -112,6 +112,106 @@ def _locale_fields(locale: str) -> dict:
     if region:
         out["region"] = region
     return out
+
+
+_TLD_LOCALE: dict[str, str] = {
+    "ch": "de-CH", "de": "de-DE", "at": "de-AT", "uk": "en-GB", "gb": "en-GB",
+    "fr": "fr-FR", "it": "it-IT", "es": "es-ES", "nl": "nl-NL", "be": "nl-BE",
+    "se": "sv-SE", "no": "nb-NO", "dk": "da-DK", "fi": "fi-FI", "pl": "pl-PL",
+    "cz": "cs-CZ", "pt": "pt-PT", "ie": "en-IE", "ca": "en-CA", "au": "en-AU",
+    "nz": "en-NZ", "jp": "ja-JP", "kr": "ko-KR", "in": "en-IN", "sg": "en-SG",
+    "hk": "zh-HK", "tw": "zh-TW", "br": "pt-BR", "mx": "es-MX", "za": "en-ZA",
+    "ae": "en-AE", "il": "he-IL",
+}
+_INLINE_CCTLD_RE = re.compile(
+    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2})\b", re.I
+)
+_CURRENCY_LOCALE: dict[str, str] = {
+    "CHF": "de-CH", "GBP": "en-GB", "CAD": "en-CA", "AUD": "en-AU",
+    "NZD": "en-NZ", "JPY": "ja-JP", "KRW": "ko-KR", "INR": "en-IN",
+    "BRL": "pt-BR", "MXN": "es-MX", "SEK": "sv-SE", "NOK": "nb-NO",
+    "DKK": "da-DK", "PLN": "pl-PL", "CZK": "cs-CZ", "SGD": "en-SG",
+    "HKD": "zh-HK", "ZAR": "en-ZA", "AED": "en-AE", "ILS": "he-IL",
+}
+_CURRENCY_RE = re.compile(
+    r"\b(" + "|".join(_CURRENCY_LOCALE) + r")\b", re.I
+)
+_COUNTRY_LOCALE: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:switzerland|schweiz|suisse|svizzera)\b", re.I), "de-CH"),
+    (re.compile(r"\b(?:germany|deutschland)\b", re.I), "de-DE"),
+    (re.compile(r"\b(?:austria|österreich|oesterreich)\b", re.I), "de-AT"),
+    (re.compile(r"\bfrance\b", re.I), "fr-FR"),
+    (re.compile(r"\b(?:italy|italia)\b", re.I), "it-IT"),
+    (re.compile(r"\b(?:spain|españa)\b", re.I), "es-ES"),
+    (re.compile(r"\b(?:netherlands|nederland)\b", re.I), "nl-NL"),
+    (re.compile(r"\b(?:belgium|belgië|belgique)\b", re.I), "nl-BE"),
+    (re.compile(r"\b(?:sweden|sverige)\b", re.I), "sv-SE"),
+    (re.compile(r"\b(?:norway|norge)\b", re.I), "nb-NO"),
+    (re.compile(r"\b(?:denmark|danmark)\b", re.I), "da-DK"),
+    (re.compile(r"\b(?:poland|polska)\b", re.I), "pl-PL"),
+    (re.compile(r"\b(?:united kingdom|great britain|britain|uk)\b", re.I), "en-GB"),
+    (re.compile(r"\bcanada\b", re.I), "en-CA"),
+    (re.compile(r"\baustralia\b", re.I), "en-AU"),
+    (re.compile(r"\bnew zealand\b", re.I), "en-NZ"),
+    (re.compile(r"\bjapan\b", re.I), "ja-JP"),
+    (re.compile(r"\bsouth korea\b", re.I), "ko-KR"),
+    (re.compile(r"\bindia\b", re.I), "en-IN"),
+    (re.compile(r"\b(?:brazil|brasil)\b", re.I), "pt-BR"),
+    (re.compile(r"\b(?:mexico|méxico)\b", re.I), "es-MX"),
+)
+
+
+def _infer_locale(text: str, domains: list[str] | None = None) -> str:
+    """Infer a BCP-47 locale when the caller left ``locale`` blank.
+
+    Uses only country-agnostic signals: uniform ccTLDs in ``domains``, inline
+    ccTLD domains in ``text``, unambiguous ISO-4217 currency codes, or explicit
+    country names. Plain English queries without regional cues stay ``en-US``.
+    """
+    if domains:
+        tlds: set[str] = set()
+        for raw in domains:
+            host = (raw or "").strip().lower().split(":", 1)[0].rstrip(".")
+            if not host or "." not in host:
+                tlds.clear()
+                break
+            tld = host.rsplit(".", 1)[-1]
+            if tld in _TLD_LOCALE:
+                tlds.add(tld)
+            else:
+                tlds.clear()
+                break
+        if len(tlds) == 1:
+            return _TLD_LOCALE[next(iter(tlds))]
+    if text:
+        inline_tlds = {
+            m.group(1).lower()
+            for m in _INLINE_CCTLD_RE.finditer(text)
+            if m.group(1).lower() in _TLD_LOCALE
+        }
+        if len(inline_tlds) == 1:
+            return _TLD_LOCALE[next(iter(inline_tlds))]
+        cm = _CURRENCY_RE.search(text)
+        if cm:
+            return _CURRENCY_LOCALE[cm.group(1).upper()]
+        for pat, loc in _COUNTRY_LOCALE:
+            if pat.search(text):
+                return loc
+    return ""
+
+
+def _without_locale_cues(text: str, locale: str) -> str:
+    """Remove only the country/currency cue already carried by ``locale``."""
+    if not locale or not text:
+        return text
+    out = text
+    for pattern, cue_locale in _COUNTRY_LOCALE:
+        if cue_locale == locale:
+            out = pattern.sub(" ", out)
+    for match in list(_CURRENCY_RE.finditer(out)):
+        if _CURRENCY_LOCALE.get(match.group(1).upper()) == locale:
+            out = out.replace(match.group(0), " ")
+    return " ".join(out.split())
 
 
 def _operator_host(raw: str) -> str:
@@ -278,6 +378,7 @@ class Engine:
         text, domains, exclude_domains = _extract_operators(
             text, domains, exclude_domains
         )
+        effective_locale = locale or _infer_locale(text, domains)
         q = Query(
             text=text,
             intent=intent,  # type: ignore[arg-type]
@@ -285,7 +386,7 @@ class Engine:
             domains=domains or [],
             exclude_domains=exclude_domains or [],
             freshness=freshness,  # type: ignore[arg-type]
-            **_locale_fields(locale),
+            **_locale_fields(effective_locale),
         )
         if getattr(getattr(self, "s", None), "prefetch_yield", False):
             # The new search outranks the last one's speculative page
@@ -426,6 +527,7 @@ class Engine:
         text, domains, exclude_domains = _extract_operators(
             text, domains, exclude_domains
         )
+        effective_locale = locale or _infer_locale(text, domains)
         q = Query(
             text=text,
             intent=intent,  # type: ignore[arg-type]
@@ -433,14 +535,14 @@ class Engine:
             domains=domains or [],
             exclude_domains=exclude_domains or [],
             freshness=freshness,  # type: ignore[arg-type]
-            **_locale_fields(locale),
+            **_locale_fields(effective_locale),
         )
         async for res in self.router.search_stream(q, allow_expensive=allow_expensive):
             yield res
 
     async def find_items(
         self, text: str, *, domains: list[str] | None = None, k: int = 10,
-        use_browser: bool = False,
+        use_browser: bool = False, locale: str = "",
     ) -> list[Item]:
         """Normalized, deduplicated marketplace listings for a product query.
 
@@ -453,26 +555,60 @@ class Engine:
         # "sony wh-1000xm5 site:bestbuy.com" used to search the operator as
         # words and leave the domain scope empty.
         text, domains, _exc = _extract_operators(text, domains, None)
-        q = Query(text=text, intent="shopping", k=k, domains=domains or [])
+        effective_locale = locale or _infer_locale(text, domains)
+        q = Query(
+            text=_without_locale_cues(text, effective_locale),
+            intent="shopping",
+            k=k,
+            domains=domains or [],
+            **_locale_fields(effective_locale),
+        )
+        budget = float(getattr(self.s, "items_timeout_s", 30.0) or 30.0)
+        deadline = time.monotonic() + budget
         ctx = ProviderContext(
             ladder=self.ladder, settings=self.s,
             session_id=self.ladder.session_id, router=self.router,
+            extra={"items_deadline": deadline},
         )
+
+        async def call_bounded(provider) -> list[Item]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderError("marketplace", f"find_items deadline exceeded ({budget:.0f}s)")
+            task = asyncio.ensure_future(provider.find_items(q, ctx))
+            try:
+                done, _pending = await asyncio.wait({task}, timeout=remaining)
+            except asyncio.CancelledError:
+                task.cancel()
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                raise
+            if task in done:
+                return task.result()
+            # Do not wait for a browser's cancellation to unwind: that cleanup
+            # can take as long as the navigation timeout. The callback consumes
+            # its eventual result/exception and the warm lease still releases.
+            task.cancel()
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            raise ProviderError("marketplace", f"find_items deadline exceeded ({budget:.0f}s)")
 
         items: list[Item] = []
         failures: list[str] = []
         answered = False
         provider = self.registry.get("marketplace") or MarketplaceItems()
         try:
-            items = await provider.find_items(q, ctx)  # type: ignore[attr-defined]
+            items = await call_bounded(provider)
             answered = True
+        except NotFound:
+            # A conclusively missing target needs no rendered retry of the same
+            # stale discovery candidates. Preserve the terminal 404 for callers.
+            raise
         except Exception as exc:  # noqa: BLE001 -- the refusal is kept, see below
             failures.append(f"{type(exc).__name__}: {str(exc)[:200]}")
 
         if not items and (use_browser or self.s.max_tier >= 2):
             fallback = self.registry.get("sidecar_listings") or SidecarListings()
             try:
-                items = await fallback.find_items(q, ctx)  # type: ignore[attr-defined]
+                items = await call_bounded(fallback)
                 answered = True
             except Exception as exc:  # noqa: BLE001
                 failures.append(f"{type(exc).__name__}: {str(exc)[:200]}")
@@ -485,7 +621,7 @@ class Engine:
             # "all product pages failed" was swallowed here into [] and the
             # tool, the API and the CLI all reported an honest empty).
             raise ProviderError("marketplace", "; ".join(failures)[:400])
-        return merge_items(items)[:k]
+        return merge_items([it for it in items if it.price.amount is not None])[:k]
 
     async def find_local_items(
         self, text: str, *, city: str = "", k: int = 20,

@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .config import get_settings
 from .engine import Engine
-from .errors import Blocked, ConfigError, SearchioError, TargetRefused, TranscriptError
+from .errors import Blocked, ConfigError, NotFound, SearchioError, TargetRefused, TranscriptError
 
 _engine: Engine | None = None
 _http_log = logging.getLogger("searchio.http")
@@ -60,7 +60,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="searchio",
-    version="0.4.0",
+    version="0.5.0",
     description="LLM-assisted search over a blocking-resistant acquisition ladder.",
     lifespan=lifespan,
 )
@@ -152,6 +152,8 @@ def _http_error(exc: Exception) -> HTTPException:
     An agent programs against these codes; a bare 500 tells it nothing."""
     if isinstance(exc, Blocked):
         return HTTPException(451, f"blocked by {exc.vendor or 'unknown'}: {exc.reason}")
+    if isinstance(exc, NotFound):
+        return HTTPException(404, str(exc))
     if isinstance(exc, TargetRefused):
         return HTTPException(400, f"target_refused: {exc}")
     if isinstance(exc, ConfigError):
@@ -275,11 +277,12 @@ async def items(
     k: int = QueryParam(10, ge=1, le=50),
     domains: str = QueryParam("", max_length=2000),
     browser: bool = QueryParam(False, description="Allow the stealth browser tier."),
+    locale: str = QueryParam("", max_length=35, description="Market locale, e.g. en-GB or de-DE."),
 ) -> dict:
     eng = engine()
     try:
         found = await eng.find_items(
-            q, k=k, use_browser=browser,
+            q, k=k, use_browser=browser, locale=locale,
             domains=[d.strip() for d in domains.split(",") if d.strip()] or None,
         )
     except (SearchioError, ValidationError) as exc:

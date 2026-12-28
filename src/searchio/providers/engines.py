@@ -24,6 +24,7 @@ import re
 import urllib.parse
 from collections import deque
 from html import unescape
+from pathlib import Path
 
 from ..errors import Blocked, ProviderError, SearchioError
 from ..models import Capability, Doc, Query
@@ -105,6 +106,26 @@ def _unwrap_bing(href: str) -> str:
         return href
 
 
+_YAHOO_RU = re.compile(r"/RU=([^/]+)/RK=", re.I)
+
+
+def _unwrap_yahoo(href: str) -> str:
+    """Decode a Yahoo Search /RU=<encoded>/RK=... redirect back to the target URL."""
+    if "/RU=" not in href and "/ru=" not in href:
+        return href
+    try:
+        parts = urllib.parse.urlsplit(href if "://" in href else "https:" + href)
+        host = (parts.hostname or "").lower()
+        if not (host == "yahoo.com" or host.endswith(".yahoo.com")):
+            return href
+        m = _YAHOO_RU.search(parts.path)
+        if m:
+            return urllib.parse.unquote(m.group(1))
+    except Exception:
+        pass
+    return href
+
+
 # A parsed result that still points at the provider's own redirect or ad
 # endpoint is not a result. DDG's ad blocks ride the same result__a anchors as
 # organic results, with /y.js hrefs, and an /l/ link whose uddg param is
@@ -115,7 +136,8 @@ def _unwrap_bing(href: str) -> str:
 # duckduckgo.com/y.js?ad_domain=... and the scenario fetched the ad hop).
 _SELF_REDIRECTS = {
     "duckduckgo.com": ("/y.js", "/l/"),
-    "bing.com": ("/ck/a",),
+    "bing.com": ("/ck/a", "/aclick"),
+    "yahoo.com": ("/_ylt=", "/ru=", "/cbclk", "/yhs/"),
 }
 
 
@@ -225,6 +247,88 @@ def parse_bing(html: str, limit: int) -> list[tuple[str, str, str, str]]:
     return out
 
 
+_YAHOO_BREADCRUMB = re.compile(
+    r"^(?:https?://)?[a-z0-9.-]+\.[a-z]{2,}(?:\s*[›·]\s*[^\s›·]+)*\s*"
+    r"|^(?:\s*[›·]\s*[^\s›·]+)+\s*",
+    re.I,
+)
+_YAHOO_ALGO_RE = re.compile(r'<div[^>]+class="[^"]*\balgo\b[^"]*"[^>]*>(?P<block>.*?)</div>\s*</div>', re.I | re.S)
+_YAHOO_LINK_RE = re.compile(r'<h3[^>]*>.*?<a[^>]+href="(?P<url>[^"]+)"[^>]*>(?P<title>.*?)</a>', re.I | re.S)
+
+
+def _clean_yahoo_title(node) -> str:
+    """Extract clean result title from a Yahoo anchor, dropping inline URL breadcrumbs."""
+    # Yahoo's organic <a> puts the clean title (without the breadcrumb <span>)
+    # in aria-label; prefer it when present.
+    aria = _clean(unescape(node.attributes.get("aria-label") or ""))
+    if aria:
+        return _YAHOO_BREADCRUMB.sub("", aria).strip() or aria
+    raw = _clean(node.text())
+    try:
+        for sp in node.css("span"):
+            st = _clean(sp.text())
+            cls = sp.attributes.get("class") or ""
+            if st and (
+                "›" in st
+                or "·" in st
+                or "p-crumb" in cls
+                or re.match(r"^(?:https?://)?[a-z0-9.-]+\.[a-z]{2,}\b", st, re.I)
+            ):
+                if raw.startswith(st):
+                    raw = raw[len(st):].strip()
+    except Exception:
+        pass
+    cleaned = _YAHOO_BREADCRUMB.sub("", raw).strip()
+    return cleaned or raw
+
+
+def parse_yahoo(html: str, limit: int) -> list[tuple[str, str, str, str]]:
+    """Organic Yahoo Search results (div.algo)."""
+    tree = _tree(html)
+    if tree is None:
+        return _parse_yahoo_re(html, limit)
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for div in tree.css("div.algo"):
+        a = div.css_first("h3.title a") or div.css_first("h3 a") or div.css_first("a")
+        if a is None:
+            continue
+        url = _unwrap_yahoo(unescape(a.attributes.get("href") or ""))
+        if not url.startswith("http") or url in seen or _is_self_redirect(url):
+            continue
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host == "yahoo.com" or host.endswith(".yahoo.com"):
+            continue
+        seen.add(url)
+        title = _clean_yahoo_title(a)
+        cap = div.css_first(".compText p") or div.css_first(".compText") or div.css_first("p")
+        out.append((url, title, _clean(cap.text())[:300] if cap is not None else "", ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _parse_yahoo_re(html: str, limit: int) -> list[tuple[str, str, str, str]]:
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for m in _YAHOO_ALGO_RE.finditer(html):
+        link = _YAHOO_LINK_RE.search(m.group("block"))
+        if not link:
+            continue
+        url = _unwrap_yahoo(unescape(link.group("url")))
+        if not url.startswith("http") or url in seen or _is_self_redirect(url):
+            continue
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host == "yahoo.com" or host.endswith(".yahoo.com"):
+            continue
+        seen.add(url)
+        title = _YAHOO_BREADCRUMB.sub("", _clean(link.group("title"))).strip() or _clean(link.group("title"))
+        out.append((url, title, "", ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
 # ── regex fallbacks (used only when selectolax is unavailable) ───────────────
 
 
@@ -327,6 +431,14 @@ def specific_terms(terms: list[str]) -> list[str]:
     return [t for t in terms if any(c.isdigit() for c in t)]
 
 
+_CODE_SEP_RE = re.compile(r"-|(?<=\d)\s+(?=[a-z])|(?<=[a-z])\s+(?=\d)")
+
+
+def _compact_code(s: str) -> str:
+    """Collapse hyphens and digit<->letter spaces so '16gb' matches '16 GB' and 'wh1000xm5' matches 'wh-1000xm5'."""
+    return _CODE_SEP_RE.sub("", s)
+
+
 def looks_degraded(query: str, rows: list[tuple], *, floor: float = 0.34) -> bool:
     """True when a result set does not appear to answer the query at all.
 
@@ -348,14 +460,21 @@ def looks_degraded(query: str, rows: list[tuple], *, floor: float = 0.34) -> boo
 
     specific = specific_terms(terms)
     if specific:
-        hits = sum(1 for h in hays if any(t in h for t in specific))
+        compact_hays = [_compact_code(h) for h in hays]
+        spec_pairs = [(t, _compact_code(t)) for t in specific]
+        hits = sum(
+            1 for h, hc in zip(hays, compact_hays)
+            if any(t in h or (tc and tc in hc) for t, tc in spec_pairs)
+        )
         return (hits / len(hays)) < floor
 
     coverage = sum(sum(1 for t in terms if t in h) / len(terms) for h in hays) / len(hays)
     return coverage < 0.30
 
 
-def _apply_operators(q: Query) -> str:
+def _apply_operators(
+    q: Query, *, domains: list[str] | None = None, max_domains: int = 0
+) -> str:
     """Fold allow/deny domain lists into engine query operators.
 
     Freshness is deliberately NOT an operator: DuckDuckGo takes it as the
@@ -364,11 +483,35 @@ def _apply_operators(q: Query) -> str:
     floor here; bench/span.py news.fresh_week caught that.)
     """
     text = q.text
-    if q.domains:
-        text += " (" + " OR ".join(f"site:{d}" for d in q.domains) + ")"
-    for d in q.exclude_domains:
+    doms = list(q.domains if domains is None else domains)
+    if max_domains > 0:
+        doms = doms[:max_domains]
+    if doms:
+        text += " (" + " OR ".join(f"site:{d}" for d in doms) + ")"
+    # Keep the wire query compact. The router still enforces the COMPLETE
+    # exclusion list after the fan-out, so long deny lists lose no guarantees.
+    for d in q.exclude_domains[:4]:
         text += f" -site:{d}"
     return text
+
+
+def _domain_chunks(
+    domains: list[str], chunk_size: int, max_chunks: int = 3
+) -> list[list[str]]:
+    """Split oversized domain allowlists into small engine-safe ``site:`` groups.
+
+    Sending 9-15 ``site:`` OR-terms in a single query triggers DuckDuckGo's
+    HTTP 202 anomaly challenge and Bing soft-degradation. Small chunks stay
+    within normal search-engine query complexity while covering the allowlist.
+    """
+    if not domains:
+        return [[]]
+    if len(domains) <= chunk_size:
+        return [list(domains)]
+    return [
+        list(domains[i : i + chunk_size])
+        for i in range(0, len(domains), chunk_size)
+    ][:max_chunks]
 
 
 #: Query.freshness -> DuckDuckGo's df parameter.
@@ -479,47 +622,74 @@ class DuckDuckGo(Provider):
         super().__init__()
         self._order = _EndpointOrder()
 
+    MAX_SITE_OPERATORS = 4
+
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
-        query = urllib.parse.quote_plus(_apply_operators(q))
         fresh = _DDG_FRESH.get(q.freshness, "")
-
-        def attempt(tmpl, parser):
-            async def run() -> tuple[list[Doc] | None, str]:
-                url = tmpl.format(q=query)
-                if fresh:
-                    url += f"&df={fresh}"
-                try:
-                    res = await ctx.ladder.fetch(url, max_tier=1)
-                except Blocked as exc:
-                    return None, f"{url.split('/')[2]}: blocked({exc.vendor})"
-                except Exception as exc:
-                    return None, f"{type(exc).__name__}"
-                rows = await _parse(ctx, parser, res.body, q.k)
-                if rows and looks_degraded(q.text, rows):
-                    return None, "degraded_results"
-                if rows:
-                    return [
-                        Doc(url=u, title=t, snippet=s, source=self.name, rank=i,
-                            published=pub or None)
-                        for i, (u, t, s, pub) in enumerate(rows)
-                    ], ""
-                return None, "no_results"
-            return run
-
         s = getattr(ctx, "settings", None)
         # html and lite are one backend behind one IP reputation: a wall on
         # the first is the answer for both (measured live: lite drew the
         # same anomaly modal every time, ~3 s later, after the limiter's
         # post-block wait).
         stop = _is_wall if getattr(s, "block_skip_siblings", False) else None
-        makers = [attempt(t, p) for t, p in self.ENDPOINTS]
-        idx = self._order.order(len(makers), getattr(s, "endpoint_learning", False))
-        docs, errors = await run_hedged(
-            self._order.wrap(idx, makers), getattr(s, "hedge_ms", 0), stop)
-        if docs is not None:
-            return docs
-        raise ProviderError(self.name, "; ".join(errors) or "no results",
-                            walled=bool(errors) and all(_is_wall(e) for e in errors))
+        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=4)
+        region = (q.region or "").lower()
+        language = (q.locale or "").split("-", 1)[0].lower()
+        market = ""
+        if len(region) == 2 and region.isalpha() and language:
+            market = f"{'uk' if region == 'gb' else region}-{language}"
+
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        all_errors: list[str] = []
+        for dom_chunk in chunks:
+            query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
+
+            def attempt(tmpl, parser, query=query):
+                async def run() -> tuple[list[Doc] | None, str]:
+                    url = tmpl.format(q=query)
+                    if market:
+                        url += f"&kl={market}"
+                    if fresh:
+                        url += f"&df={fresh}"
+                    try:
+                        res = await ctx.ladder.fetch(url, max_tier=1)
+                    except Blocked as exc:
+                        return None, f"{url.split('/')[2]}: blocked({exc.vendor})"
+                    except Exception as exc:
+                        return None, f"{type(exc).__name__}"
+                    rows = await _parse(ctx, parser, res.body, q.k)
+                    if rows and looks_degraded(q.text, rows):
+                        return None, "degraded_results"
+                    if rows:
+                        return [
+                            Doc(url=u, title=t, snippet=s, source=self.name, rank=i,
+                                published=pub or None)
+                            for i, (u, t, s, pub) in enumerate(rows)
+                        ], ""
+                    return None, "no_results"
+                return run
+
+            makers = [attempt(t, p) for t, p in self.ENDPOINTS]
+            idx = self._order.order(len(makers), getattr(s, "endpoint_learning", False))
+            docs, errors = await run_hedged(
+                self._order.wrap(idx, makers), getattr(s, "hedge_ms", 0), stop)
+            if docs is not None:
+                for d in docs:
+                    if d.url not in seen:
+                        seen.add(d.url)
+                        d.rank = len(merged)
+                        merged.append(d)
+                if len(merged) >= q.k:
+                    break
+            else:
+                all_errors.extend(errors)
+                if errors and any(_is_wall(e) for e in errors):
+                    break
+        if merged:
+            return merged[: q.k]
+        raise ProviderError(self.name, "; ".join(all_errors) or "no results",
+                            walled=bool(all_errors) and all(_is_wall(e) for e in all_errors))
 
 
 #: parse_offloop: bodies at least this large parse on a worker thread.
@@ -647,8 +817,9 @@ class Bing(Provider):
         self._html_after_degraded: deque[bool] = deque(maxlen=3)
         self._order = _EndpointOrder()
 
+    MAX_SITE_OPERATORS = 4
+
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
-        text = urllib.parse.quote_plus(_apply_operators(q))
         # Pin the market and language explicitly. Bing geolocates from the
         # egress IP and will happily answer an English query with Chinese
         # results from a container in the wrong region, regardless of
@@ -664,43 +835,6 @@ class Bing(Provider):
         # (2026-10-28 probe: "Chilton repair manual" vs real used-car hits).
         html_tier = 1 if getattr(s, "bing_html_tier1", False) else None
         html_first = getattr(s, "bing_html_first", False)
-        rss = (f"https://www.bing.com/search?q={text}&format=rss"
-               f"&count={max(q.k, 10)}{loc}", parse_bing_rss, None)
-        html = (f"https://www.bing.com/search?q={text}{loc}", parse_bing, html_tier)
-        attempts = (html, rss) if html_first else (rss, html)
-
-        def attempt(url, parser, tier=None):
-            async def run() -> tuple[list[Doc] | None, str]:
-                try:
-                    res = await ctx.ladder.fetch(url, max_tier=1, force_tier=tier)
-                except Blocked as exc:
-                    return None, f"blocked({exc.vendor})"
-                except SearchioError as exc:
-                    # Any fetch failure -- a transient reset/timeout, a
-                    # refusal -- is this ATTEMPT failing, not Bing failing
-                    # (bug 172): the RSS->HTML ladder exists so a flaky RSS
-                    # fetch falls back to the HTML SERP. Only Blocked was
-                    # caught before, so a common transient RSS error skipped
-                    # the fallback and failed the provider outright. The
-                    # parse call stays OUTSIDE the try, so a parser
-                    # regression still surfaces.
-                    return None, f"{type(exc).__name__}: {str(exc)[:60]}"
-                rows = await _parse(ctx, parser, res.body, q.k)
-                if not rows:
-                    return None, "no_results"
-                if looks_degraded(q.text, rows):
-                    # Not an error we can retry around -- the engine is
-                    # brushing this client off. Report it so the router opens
-                    # the breaker and the fan-out leans on providers that are
-                    # still answering honestly.
-                    return None, "degraded_results"
-                return [
-                    Doc(url=u, title=t, snippet=s, source=self.name, rank=i,
-                        published=pub or None)
-                    for i, (u, t, s, pub) in enumerate(rows)
-                ], ""
-            return run
-
         # The HTML-after-degraded bookkeeping assumes RSS goes first.
         learn = getattr(s, "degraded_skip", False) and not html_first
 
@@ -716,18 +850,175 @@ class Bing(Provider):
                     and not any(self._html_after_degraded)
                     and random.randrange(self.PROBE_ODDS) != 0)
 
-        makers = [attempt(u, p, t) for u, p, t in attempts]
-        idx = self._order.order(len(makers), getattr(s, "endpoint_learning", False))
-        docs, errors = await run_hedged(
-            self._order.wrap(idx, makers), getattr(s, "hedge_ms", 0), stop)
-        if (not html_first and idx[0] == 0 and errors[:1] == ["degraded_results"]
-                and (docs is not None or len(errors) > 1)):
-            # The HTML fallback ran after a degraded RSS: remember how it did.
-            self._html_after_degraded.append(docs is not None)
-        if docs is not None:
-            return docs
-        raise ProviderError(self.name, "; ".join(errors) or "no results",
-                            walled=bool(errors) and all(_is_wall(e) for e in errors))
+        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=4)
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        all_errors: list[str] = []
+
+        for dom_chunk in chunks:
+            text = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
+            rss = (f"https://www.bing.com/search?q={text}&format=rss"
+                   f"&count={max(q.k, 10)}{loc}", parse_bing_rss, None)
+            html = (f"https://www.bing.com/search?q={text}{loc}", parse_bing, html_tier)
+            attempts = (html, rss) if html_first else (rss, html)
+
+            def attempt(url, parser, tier=None):
+                async def run() -> tuple[list[Doc] | None, str]:
+                    try:
+                        res = await ctx.ladder.fetch(url, max_tier=1, force_tier=tier)
+                    except Blocked as exc:
+                        return None, f"blocked({exc.vendor})"
+                    except SearchioError as exc:
+                        # Any fetch failure -- a transient reset/timeout, a
+                        # refusal -- is this ATTEMPT failing, not Bing failing
+                        # (bug 172): the RSS->HTML ladder exists so a flaky RSS
+                        # fetch falls back to the HTML SERP. Only Blocked was
+                        # caught before, so a common transient RSS error skipped
+                        # the fallback and failed the provider outright. The
+                        # parse call stays OUTSIDE the try, so a parser
+                        # regression still surfaces.
+                        return None, f"{type(exc).__name__}: {str(exc)[:60]}"
+                    rows = await _parse(ctx, parser, res.body, q.k)
+                    if not rows:
+                        return None, "no_results"
+                    if looks_degraded(q.text, rows):
+                        # Not an error we can retry around -- the engine is
+                        # brushing this client off. Report it so the router opens
+                        # the breaker and the fan-out leans on providers that are
+                        # still answering honestly.
+                        return None, "degraded_results"
+                    return [
+                        Doc(url=u, title=t, snippet=s, source=self.name, rank=i,
+                            published=pub or None)
+                        for i, (u, t, s, pub) in enumerate(rows)
+                    ], ""
+                return run
+
+            makers = [attempt(u, p, t) for u, p, t in attempts]
+            idx = self._order.order(len(makers), getattr(s, "endpoint_learning", False))
+            docs, errors = await run_hedged(
+                self._order.wrap(idx, makers), getattr(s, "hedge_ms", 0), stop)
+            if (not html_first and idx[0] == 0 and errors[:1] == ["degraded_results"]
+                    and (docs is not None or len(errors) > 1)):
+                # The HTML fallback ran after a degraded RSS: remember how it did.
+                self._html_after_degraded.append(docs is not None)
+            if docs is not None:
+                for d in docs:
+                    if d.url not in seen:
+                        seen.add(d.url)
+                        d.rank = len(merged)
+                        merged.append(d)
+                if len(merged) >= q.k:
+                    break
+            else:
+                all_errors.extend(errors)
+                if errors and (any(_is_wall(e) for e in errors) or all(e == "degraded_results" for e in errors)):
+                    break
+
+        if merged:
+            return merged[: q.k]
+        raise ProviderError(self.name, "; ".join(all_errors) or "no results",
+                            walled=bool(all_errors) and all(_is_wall(e) for e in all_errors))
+
+
+#: Query.freshness -> Yahoo's btf recency parameter.
+_YAHOO_FRESH = {"day": "d", "week": "w", "month": "m"}
+#: Regional Yahoo Search subdomains that answer 200 OK over Tier-1 Safari TLS
+#: from both residential and datacenter IPs (bare search.yahoo.com 307-redirects
+#: to /_bv/y -> HTTP 500 without JS).
+_YAHOO_REGIONS: dict[str, str] = {
+    "ch": "ch",
+    "de": "de",
+    "at": "at",
+    "gb": "uk",
+    "uk": "uk",
+    "fr": "fr",
+    "it": "it",
+    "es": "es",
+    "nl": "nl",
+    "se": "se",
+    "au": "au",
+    "ca": "ca",
+}
+
+
+def _yahoo_host(q: Query) -> str:
+    """Pick the regional Yahoo Search host for ``q`` (defaulting to ca)."""
+    reg = (getattr(q, "region", "") or "").strip().lower()
+    sub = _YAHOO_REGIONS.get(reg, "ca")
+    return f"{sub}.search.yahoo.com"
+
+
+class Yahoo(Provider):
+    """Yahoo regional HTML search: a third independent keyless web generalist.
+
+    Answers cleanly over Tier-1 ``safari-mac`` TLS impersonation from both
+    residential and datacenter IPs when DuckDuckGo walls or Bing soft-degrades,
+    and honours multi-domain ``site:`` OR-groups up to 6 hosts per request.
+    """
+
+    name = "yahoo"
+    caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
+    primary_domain = "search.yahoo.com"
+    MAX_SITE_OPERATORS = 6
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        from ..net.persona import _FORCED_PERSONA
+
+        host = _yahoo_host(q)
+        btf = _YAHOO_FRESH.get(q.freshness, "")
+        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=3)
+        s = getattr(ctx, "settings", None)
+        use_force_t1 = getattr(s, "max_tier", 1) >= 1
+
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        errors: list[str] = []
+
+        tok = _FORCED_PERSONA.set("safari-mac")
+        try:
+            for dom_chunk in chunks:
+                query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
+                url = f"https://{host}/search?p={query}"
+                if btf:
+                    url += f"&btf={btf}"
+                try:
+                    if use_force_t1:
+                        res = await ctx.ladder.fetch(url, max_tier=1, force_tier=1)
+                    else:
+                        res = await ctx.ladder.fetch(url, max_tier=1)
+                except Blocked as exc:
+                    errors.append(f"{host}: blocked({exc.vendor})")
+                    break
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {str(exc)[:60]}")
+                    continue
+                rows = await _parse(ctx, parse_yahoo, res.body, q.k)
+                if rows and looks_degraded(q.text, rows):
+                    errors.append("degraded_results")
+                    continue
+                if rows:
+                    for u, t, sn, pub in rows:
+                        if u not in seen:
+                            seen.add(u)
+                            merged.append(
+                                Doc(url=u, title=t, snippet=sn, source=self.name,
+                                    rank=len(merged), published=pub or None)
+                            )
+                    if len(merged) >= q.k:
+                        break
+                else:
+                    errors.append("no_results")
+        finally:
+            _FORCED_PERSONA.reset(tok)
+
+        if merged:
+            return merged[: q.k]
+        raise ProviderError(
+            self.name,
+            "; ".join(errors) or "no results",
+            walled=bool(errors) and all(_is_wall(e) for e in errors),
+        )
 
 
 class SidecarSearch(Provider):
@@ -742,6 +1033,25 @@ class SidecarSearch(Provider):
     name = "sidecar_search"
     caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING, Capability.LOCAL})
     cost_per_1k = 5.0  # not dollars; a latency/resource penalty in the same units
+
+    def configured(self, settings) -> bool:
+        """True only when a patchright sidecar can actually be reached or spawned."""
+        if getattr(settings, "max_tier", 2) < 2:
+            return False
+        url = getattr(settings, "sidecar_url", "") or getattr(settings, "sidecar_challenge_url", "")
+        if url:
+            return True
+        if (
+            getattr(settings, "sidecar_engine", False)
+            and str(getattr(settings, "sidecar_challenge", "patchright")).strip().lower() == "engine"
+        ):
+            return False
+        script = getattr(settings, "sidecar_script", "")
+        if script and Path(script).is_file():
+            return True
+        from ..net.sidecar import default_script_path
+
+        return default_script_path() is not None
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         ladder = getattr(ctx, "ladder", None)
@@ -768,7 +1078,10 @@ class SidecarSearch(Provider):
                 "search_engine_results is a patchright-only verb and no "
                 "patchright sidecar is configured",
             )
-        res = await sc.search(_apply_operators(q), engine="auto", k=q.k)
+        # Cap site: operators so browser_sidecar.py's prose_query guard never
+        # rejects a domain-scoped product search as "31 words of prose".
+        query_str = _apply_operators(q, max_domains=3)
+        res = await sc.search(query_str, engine="auto", k=q.k)
         if not res.get("ok"):
             raise ProviderError(self.name, str(res.get("error"))[:200])
         docs: list[Doc] = []
@@ -780,7 +1093,7 @@ class SidecarSearch(Provider):
             # parse site unwraps then applies the bug-17 redirector guard;
             # this one emitted the ad hop for an agent to cite and fetch
             # (bug 52). Rank follows the EMITTED order.
-            url = _unwrap_bing(_unwrap_ddg(r.get("url") or ""))
+            url = _unwrap_yahoo(_unwrap_bing(_unwrap_ddg(r.get("url") or "")))
             if not url.startswith("http") or _is_self_redirect(url):
                 continue
             docs.append(

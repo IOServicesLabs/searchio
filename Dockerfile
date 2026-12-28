@@ -33,8 +33,8 @@
 # the warm session pool and the form tools) comes from the SwarmIO repo, also
 # private for now: the secret `swarm_token` (or `engine_token` when one token
 # reads both repos) authenticates that clone the same way. Without access the
-# build still succeeds and the image has no browser tier: `searchio doctor`
-# says so.
+# build fails rather than publishing a silently degraded browser tier. An
+# intentional browserless build requires --build-arg REQUIRE_BROWSER_SIDECAR=0.
 #   Local: docker build --secret id=engine_token,env=GH_TOKEN \
 #                       --secret id=swarm_token,env=GH_TOKEN -t searchio .
 #
@@ -45,6 +45,7 @@ ARG SWARM_REF=main
 # ── Stage 0: browser sidecar script ──────────────────────────────────────────
 FROM debian:bookworm-slim AS swarm
 ARG SWARM_REF
+ARG REQUIRE_BROWSER_SIDECAR=1
 RUN --mount=type=secret,id=swarm_token,required=false \
     --mount=type=secret,id=engine_token,required=false \
     set -eu; \
@@ -68,11 +69,14 @@ RUN --mount=type=secret,id=swarm_token,required=false \
         && git -C /swarm sparse-checkout set crates/swarm-tools/python || true; \
     fi; \
     src=/swarm/crates/swarm-tools/python; \
-    if [ -f "$src/browser_sidecar.py" ] && [ -f "$src/_sidecar_kernel.py" ]; then \
+    if [ -s "$src/browser_sidecar.py" ] && [ -s "$src/_sidecar_kernel.py" ]; then \
       cp "$src/browser_sidecar.py" "$src/_sidecar_kernel.py" /opt/swarm-sidecar/; \
       echo "browser sidecar: included"; \
+    elif [ "${REQUIRE_BROWSER_SIDECAR}" = "1" ]; then \
+      echo "ERROR: SwarmIO browser sidecar is required but was not readable" >&2; \
+      exit 1; \
     else \
-      echo "WARNING: SwarmIO not readable: this image has NO browser tier, warm pool or form tools"; \
+      echo "WARNING: explicit browserless build: NO browser tier, warm pool or form tools"; \
     fi
 
 # ── Stage 1: Rust engine sidecar ─────────────────────────────────────────────
@@ -106,6 +110,7 @@ RUN if [ -n "${ENGINE_FEATURES}" ]; then \
 
 # ── Stage 2: runtime ─────────────────────────────────────────────────────────
 FROM python:${PYTHON_VERSION}-bookworm
+ARG REQUIRE_BROWSER_SIDECAR=1
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -115,8 +120,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SEARCHIO_SIDECAR_ENGINE=1 \
     SEARCHIO_SIDECAR_AUTOSTART=1 \
     SEARCHIO_ENGINE_BIN=/usr/local/bin/se-serve \
-    # The browser sidecar script (challenge tier, warm pool, forms). When the
-    # build could not read SwarmIO the file is absent and those stay off.
+    # The browser sidecar script (challenge tier, warm pool, forms). Strict
+    # builds verify both required files below; browserless builds are explicit.
     SEARCHIO_SIDECAR_SCRIPT=/opt/swarm-sidecar/browser_sidecar.py \
     # Warm two sessions at a time here, not three: a Chromium in a container
     # renders in software, and three warms at once filled a 4 GB container.
@@ -142,6 +147,10 @@ RUN apt-get update \
 
 COPY --from=engine /engine/target/release/se-serve /usr/local/bin/se-serve
 COPY --from=swarm /opt/swarm-sidecar /opt/swarm-sidecar
+RUN if [ "${REQUIRE_BROWSER_SIDECAR}" = "1" ]; then \
+      test -s /opt/swarm-sidecar/browser_sidecar.py && \
+      test -s /opt/swarm-sidecar/_sidecar_kernel.py; \
+    fi
 
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./

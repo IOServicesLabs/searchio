@@ -23,6 +23,7 @@ from __future__ import annotations
 import html as _html
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 # Vendor signatures, checked against headers+cookies first (cheap and far more
 # reliable than body text, which varies by locale and customer template).
@@ -162,6 +163,7 @@ _BLOCK_MARKUP: tuple[str, ...] = (
 #: Which vendor a markup signature belongs to, for a response whose headers
 #: and cookies named nobody (booking.com's AWS WAF page carries no AWS header).
 _MARKUP_VENDOR: dict[str, str] = {
+    "anomaly-modal": "duckduckgo",
     "px-captcha": "perimeterx",
     "captcha-delivery.com": "datadome",
     "cf-browser-verification": "cloudflare",
@@ -172,6 +174,23 @@ _MARKUP_VENDOR: dict[str, str] = {
     "automated access to amazon data": "amazon",
     "istlwashere": "f5",
 }
+
+#: Captcha forms can sit inside a storefront nav/footer shell. Anchor the
+#: signature to the actual <form> element so documentation showing an example
+#: action remains content. The size gate excludes large real product pages.
+_AMAZON_WALL_RES = (
+    re.compile(
+        r"<form\b[^>]*\baction=[\"'][^\"']*/(?:errors(?:_page)?/validatecaptcha|checkpoint/validate)[^\"']*[\"']",
+        re.I,
+    ),
+    re.compile(r"<form\b[^>]*\bid=[\"']checkpointform[\"']", re.I),
+)
+#: Next.js / React flight state routed to a captcha page. JSON whitespace and
+#: escaped quotes are both accepted; arbitrary prose mentioning captcha is not.
+_NEXT_CAPTCHA_RE = re.compile(
+    r'\\?"page\\?"\s*:\s*\\?"[^"\\\r\n]{0,80}/captcha(?:[/?#]|\\?")',
+    re.I,
+)
 
 #: <title> signatures of a wall. The title is the vendor's own label, so it
 #: counts at any page size (a padded challenge page is still the wall).
@@ -184,6 +203,15 @@ _BLOCK_TITLES: tuple[str, ...] = (
     "are you a robot",
     "bot verification",
     "human verification",
+    "robot check",
+    "robot or human",
+)
+#: Generic security wording is a wall only on a small/interstitial page, not a
+#: bank's security guide or an account-settings document.
+_SMALL_BLOCK_TITLES: tuple[str, ...] = (
+    "security measure",
+    "verify you are human",
+    "security check",
 )
 
 #: Soft-error pages served with 200: not a wall (no rescue helps), not
@@ -197,6 +225,27 @@ _SOFT_ERROR_MARKERS: tuple[str, ...] = (
     "temporarily unavailable",
     "service unavailable",
     "bad gateway",
+)
+#: A storefront can render a full navigation shell and unrelated recommendations
+#: around an item-not-found response. These structured states and visible
+#: phrases identify the missing item without treating that shell as a wall or
+#: as a successful product page. Content-rich documentation is excluded below.
+_SOFT_404_TEXT_MARKERS: tuple[str, ...] = (
+    "we can't find this item",
+    "we can’t find this item",
+    "we can't find that item",
+    "we can’t find that item",
+    "we couldn't find that item",
+    "we couldn’t find that item",
+    "we could not find that item",
+)
+# Error enums are decisive only as values of structured error fields. A raw
+# substring also matches translation tables shipped on healthy products.
+_SOFT_404_STATE_RE = re.compile(
+    r"\\?[\"'](?:error|error_?code|error_?type|type|code|status)\\?[\"']\s*:\s*"
+    r"\\?[\"'](?:error_code_no_item|error_code_item_not_found|"
+    r"error_code_product_not_found)\\?[\"']",
+    re.I,
 )
 
 #: A CDN edge's own refusal ID. Akamai's edge error pages -- "Access Denied"
@@ -484,6 +533,31 @@ def _challenge_dominant(text: str, marker: str) -> bool:
     return len(text) < 800
 
 
+def is_captcha_url(url: str) -> bool:
+    """True only for a URL whose final path segment is exactly ``captcha``."""
+    if not url:
+        return False
+    try:
+        path = urlsplit(url).path.lower().rstrip("/")
+    except ValueError:
+        return False
+    return path.rsplit("/", 1)[-1] == "captcha"
+
+
+def is_homepage_bounce(url: str, final_url: str) -> bool:
+    """A deep link answered by the site root is a soft landing, not its page."""
+    if not url or not final_url:
+        return False
+    try:
+        asked_path = urlsplit(url).path.rstrip("/")
+        final_path = urlsplit(final_url).path.rstrip("/")
+    except ValueError:
+        return False
+    # A locale root such as /de can canonically redirect to / without being a
+    # delisted deep link. Require at least two path segments for a soft landing.
+    return bool(asked_path.count("/") >= 2 and not final_path)
+
+
 def classify(
     status: int,
     headers: dict[str, str],
@@ -591,9 +665,10 @@ def classify(
     # <title> only inspects body[:8192].
     need = max(1500, min_text)
     if len(body) > 32768 and "\ufffd" not in body:
-        text, _trunc = _visible_text_bounded(body, need)
+        text, truncated = _visible_text_bounded(body, need)
     else:
         text = visible_text(body)
+        truncated = False
     n = len(text)
     low = text.lower() if n < 1500 else ""
     blow = ""
@@ -611,6 +686,23 @@ def classify(
                     False, blocked=True, vendor=vendor or _MARKUP_VENDOR.get(m),
                     reason=f"widget:{m}", text_len=n
                 )
+    if len(body) < 400000 and n < 4000:
+        # This is independent of the small-page branch: a compact Amazon
+        # "Continue shopping" form has the same decisive markup as one wrapped
+        # in a large storefront navigation menu.
+        blow = blow or body.lower()
+        if "automated access to amazon data" in blow or any(
+            rx.search(body) for rx in _AMAZON_WALL_RES
+        ):
+            return Verdict(
+                False, blocked=True, vendor=vendor or "amazon",
+                reason="widget:amazon_captcha", text_len=n,
+            )
+        if _NEXT_CAPTCHA_RE.search(body):
+            return Verdict(
+                False, blocked=True, vendor=vendor,
+                reason="widget:next_captcha", text_len=n,
+            )
 
     # ── Bot walls ────────────────────────────────────────────────────────────
     # The <title> is the vendor's own label and counts at any size; a body
@@ -623,6 +715,10 @@ def classify(
     for m in _BLOCK_TITLES:
         if m in title_low:
             return Verdict(False, blocked=True, vendor=vendor, reason=f"title:{m}", text_len=n)
+    if n < 4000:
+        for m in _SMALL_BLOCK_TITLES:
+            if m in title_low:
+                return Verdict(False, blocked=True, vendor=vendor, reason=f"title:{m}", text_len=n)
     if n < 1500:
         for m in _BLOCK_MARKERS_STRONG:
             if m in low:
@@ -638,6 +734,15 @@ def classify(
         for m in _SOFT_ERROR_MARKERS:
             if m in low or m in title_low:
                 return Verdict(False, reason=f"soft_error:{m}", vendor=vendor, text_len=n)
+
+    # A missing item may arrive as a 200 storefront shell, including after a
+    # browser clears the vendor's challenge. An explicit machine-readable error
+    # state remains decisive after ads/recommendations hydrate around it. The
+    # visible-text path is conservative and only examines an untruncated page.
+    if _SOFT_404_STATE_RE.search(body):
+        return Verdict(False, reason="http_404", vendor=vendor, text_len=n)
+    if n < 12000 and not truncated and any(m in text.lower() for m in _SOFT_404_TEXT_MARKERS):
+        return Verdict(False, reason="http_404", vendor=vendor, text_len=n)
 
     # ── Mojibake ─────────────────────────────────────────────────────────────
     # A body heavy with U+FFFD replacement chars was decoded against the wrong

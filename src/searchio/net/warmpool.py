@@ -705,6 +705,9 @@ def session_env(session: WarmSession, *, visible: bool = False, tabs: int = 4,
         # On a wall the sidecar would otherwise relaunch the whole browser
         # (every other tab dies mid-warm), then the profile in another browser.
         "SWARM_BROWSER_HEADFUL_FALLBACK": "0",
+        # Auto-clear runs on the existing page/context; a leased session never
+        # tears down sibling tabs to retry a challenge under another profile.
+        "SWARM_BROWSER_FETCH_RELAUNCH": "0",
     }
     parent = os.environ if environ is None else environ
     if not str(parent.get("SWARM_SIDECAR_MAX_CONCURRENCY") or "").strip():
@@ -1565,6 +1568,16 @@ class WarmPool:
         for row in rows:
             s = _session_from_row(row[: len(_COLUMNS)])
             if s is None or s.id in self._closing or s.id in self._busy:
+                continue
+            # Candidate rows come straight from SQLite, where an egress is the
+            # credential-free px-xxxxxxxx label. Resolve it before launch just
+            # as _sessions()/_get() do; otherwise Chromium receives the label
+            # itself as SWARM_BROWSER_PROXY and every cold alternate-egress
+            # lease fails before it reaches the target. An egress removed from
+            # configuration stays visible in status but is not leasable: it
+            # must never silently fall back to the machine's direct address.
+            self._hydrate(s)
+            if s.proxy and _EGRESS_LABEL_RE.match(s.proxy):
                 continue
             last_pass, last_wall = _as_float(row[-2]), _as_float(row[-1])
             if last_wall > last_pass and now - last_wall < wall_ttl:

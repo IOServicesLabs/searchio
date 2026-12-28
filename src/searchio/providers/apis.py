@@ -153,6 +153,7 @@ class Wikipedia(Provider):
 
     name = "wikipedia"
     caps = frozenset({Capability.REFERENCE, Capability.WEB})
+    fixed_domains = ("wikipedia.org",)
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         url = (
@@ -231,6 +232,7 @@ class ArxivProvider(Provider):
 
     name = "arxiv"
     caps = frozenset({Capability.ACADEMIC})
+    fixed_domains = ("arxiv.org",)
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         # arxiv_https: the http URL answers 301 -> https first, a full extra
@@ -391,6 +393,7 @@ class GitHubRepos(Provider):
 
     name = "github"
     caps = frozenset({Capability.CODE})
+    fixed_domains = ("github.com",)
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         url = (
@@ -424,6 +427,13 @@ class StackExchange(Provider):
 
     name = "stackexchange"
     caps = frozenset({Capability.CODE, Capability.FORUM})
+    fixed_domains = (
+        "stackoverflow.com",
+        "stackexchange.com",
+        "superuser.com",
+        "serverfault.com",
+        "askubuntu.com",
+    )
     #: ratelimit_aware: the API's own "do not ask again before" (monotonic).
     _not_before: float = 0.0
 
@@ -509,3 +519,230 @@ class Marginalia(Provider):
                 )
             )
         return [d for d in out if d.url]
+
+
+def _api_query(q: Query) -> str:
+    """Apply site:/-site: operators for official SERP APIs."""
+    text = q.text
+    if q.domains:
+        text += " (" + " OR ".join(f"site:{d}" for d in q.domains[:6]) + ")"
+    for d in q.exclude_domains[:4]:
+        text += f" -site:{d}"
+    return text
+
+
+async def _http_json(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout_s: float = 12.0,
+    provider_name: str = "api",
+) -> Any:
+    """Direct JSON call for key-authenticated official SERP APIs."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.request(
+                method, url, headers=headers, params=params, json=json_body
+            )
+    except Exception as exc:
+        raise ProviderError(provider_name, f"{type(exc).__name__}: {str(exc)[:120]}") from exc
+    if resp.status_code == 429:
+        ra = float(resp.headers.get("retry-after", "60") or 60)
+        raise RateLimited(f"{provider_name} rate limited (HTTP 429)", retry_after=ra)
+    if resp.status_code >= 400:
+        raise ProviderError(provider_name, f"HTTP {resp.status_code}: {resp.text[:150]}")
+    try:
+        return resp.json()
+    except Exception as exc:
+        raise ProviderError(provider_name, f"invalid JSON: {exc}") from exc
+
+
+class BraveSearchAPI(Provider):
+    """Brave Web Search REST API (optional, activated by ``SEARCHIO_BRAVE_KEY``)."""
+
+    name = "brave"
+    caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
+    key_field = "brave_key"
+    primary_domain = "api.search.brave.com"
+
+    _FRESH = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        key = getattr(getattr(ctx, "settings", None), "brave_key", "") or ""
+        if not key:
+            raise ProviderError(self.name, "brave_key not configured")
+        params: dict[str, Any] = {
+            "q": _api_query(q),
+            "count": min(q.k, 20),
+        }
+        if q.region:
+            params["country"] = q.region.upper()
+        if q.freshness in self._FRESH:
+            params["freshness"] = self._FRESH[q.freshness]
+        data = await _http_json(
+            "GET",
+            "https://api.search.brave.com/res/v1/web/search",
+            headers={"Accept": "application/json", "X-Subscription-Token": key},
+            params=params,
+            provider_name=self.name,
+        )
+        web = (data.get("web") or {}) if isinstance(data, dict) else {}
+        out: list[Doc] = []
+        for i, r in enumerate(web.get("results") or []):
+            url = r.get("url") or ""
+            if not url.startswith("http"):
+                continue
+            out.append(
+                Doc(
+                    url=url,
+                    title=_plain(r.get("title") or ""),
+                    snippet=_plain(r.get("description") or "")[:300],
+                    published=r.get("page_age") or None,
+                    source=self.name,
+                    rank=i,
+                )
+            )
+        return out
+
+
+class SerperAPI(Provider):
+    """Serper.dev Google Search REST API (optional, ``SEARCHIO_SERPER_KEY``)."""
+
+    name = "serper"
+    caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
+    key_field = "serper_key"
+    primary_domain = "google.serper.dev"
+
+    _TBS = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        key = getattr(getattr(ctx, "settings", None), "serper_key", "") or ""
+        if not key:
+            raise ProviderError(self.name, "serper_key not configured")
+        payload: dict[str, Any] = {"q": _api_query(q), "num": min(q.k, 20)}
+        if q.region:
+            payload["gl"] = q.region.lower()
+        if q.locale:
+            payload["hl"] = q.locale.split("-")[0].lower()
+        if q.freshness in self._TBS:
+            payload["tbs"] = self._TBS[q.freshness]
+        data = await _http_json(
+            "POST",
+            "https://google.serper.dev/search",
+            headers={"X-API-KEY": key, "Content-Type": "application/json"},
+            json_body=payload,
+            provider_name=self.name,
+        )
+        out: list[Doc] = []
+        for i, r in enumerate((data.get("organic") or []) if isinstance(data, dict) else []):
+            url = r.get("link") or ""
+            if not url.startswith("http"):
+                continue
+            out.append(
+                Doc(
+                    url=url,
+                    title=_plain(r.get("title") or ""),
+                    snippet=_plain(r.get("snippet") or "")[:300],
+                    source=self.name,
+                    rank=i,
+                )
+            )
+        return out
+
+
+class TavilyAPI(Provider):
+    """Tavily Search REST API (optional, ``SEARCHIO_TAVILY_KEY``)."""
+
+    name = "tavily"
+    caps = frozenset({Capability.WEB, Capability.NEWS})
+    key_field = "tavily_key"
+    primary_domain = "api.tavily.com"
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        key = getattr(getattr(ctx, "settings", None), "tavily_key", "") or ""
+        if not key:
+            raise ProviderError(self.name, "tavily_key not configured")
+        payload: dict[str, Any] = {
+            "api_key": key,
+            "query": q.text,
+            "max_results": min(q.k, 20),
+        }
+        if q.domains:
+            payload["include_domains"] = list(q.domains)
+        if q.exclude_domains:
+            payload["exclude_domains"] = list(q.exclude_domains)
+        if q.intent == "news":
+            payload["topic"] = "news"
+        data = await _http_json(
+            "POST",
+            "https://api.tavily.com/search",
+            headers={"Content-Type": "application/json"},
+            json_body=payload,
+            provider_name=self.name,
+        )
+        out: list[Doc] = []
+        for i, r in enumerate((data.get("results") or []) if isinstance(data, dict) else []):
+            url = r.get("url") or ""
+            if not url.startswith("http"):
+                continue
+            out.append(
+                Doc(
+                    url=url,
+                    title=_plain(r.get("title") or ""),
+                    snippet=_plain(r.get("content") or "")[:300],
+                    published=r.get("published_date") or None,
+                    source=self.name,
+                    rank=i,
+                )
+            )
+        return out
+
+
+class SerpApiProvider(Provider):
+    """SerpApi Google Search REST API (optional, ``SEARCHIO_SERPAPI_KEY``)."""
+
+    name = "serpapi"
+    caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
+    key_field = "serpapi_key"
+    primary_domain = "serpapi.com"
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        key = getattr(getattr(ctx, "settings", None), "serpapi_key", "") or ""
+        if not key:
+            raise ProviderError(self.name, "serpapi_key not configured")
+        params: dict[str, Any] = {
+            "engine": "google",
+            "q": _api_query(q),
+            "num": min(q.k, 20),
+            "api_key": key,
+        }
+        if q.region:
+            params["gl"] = q.region.lower()
+        if q.locale:
+            params["hl"] = q.locale.split("-")[0].lower()
+        data = await _http_json(
+            "GET",
+            "https://serpapi.com/search.json",
+            params=params,
+            provider_name=self.name,
+        )
+        out: list[Doc] = []
+        for i, r in enumerate((data.get("organic_results") or []) if isinstance(data, dict) else []):
+            url = r.get("link") or ""
+            if not url.startswith("http"):
+                continue
+            out.append(
+                Doc(
+                    url=url,
+                    title=_plain(r.get("title") or ""),
+                    snippet=_plain(r.get("snippet") or "")[:300],
+                    source=self.name,
+                    rank=i,
+                )
+            )
+        return out

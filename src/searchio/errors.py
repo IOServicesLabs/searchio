@@ -29,6 +29,20 @@ class TransientError(SearchioError):
     """Network-level flake. Retry the same tier before escalating."""
 
 
+class NotFound(SearchioError):
+    """The origin conclusively answered that the requested resource is gone."""
+
+    def __init__(self, url: str, status: int = 404, escalations=()) -> None:
+        self.url = url
+        self.status = status
+        self.reason = "http_410" if status == 410 else "http_404"
+        self.escalations = tuple(escalations)
+        detail = f"{url}: item_not_found (HTTP {status})"
+        if self.escalations:
+            detail += f" (tried {list(self.escalations)})"
+        super().__init__(detail)
+
+
 class TargetRefused(TransientError):
     """Policy refusal: the URL itself is off-limits (link-local/unspecified
     IP literal, non-http(s) scheme).

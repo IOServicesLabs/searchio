@@ -186,14 +186,14 @@ _LD_RE = re.compile(
 #: Bounded (rider to bug 107): a price is never more than ~20 characters of
 #: digits and separators, and the unbounded ``[...]*`` made the search
 #: quadratic -- a 20 KB run of "1,1,1," took a minute per parse_price call.
-_NUM = r"\d(?:[\d.,\u00a0\u202f '\u2019]{0,22}\d)?"
+_NUM = r"\d(?:[\d.,\u00a0\u202f '\u2019]{0,22}\d)?(?:[.,][-\u2013\u2014])?"
 _CODES = (r"USD|EUR|GBP|CAD|AUD|JPY|CHF|SEK|NOK|DKK|PLN|CZK|INR|CNY|KRW|MXN|BRL"
           r"|HKD|NZD|SGD|TRY|RUB|THB|ZAR|HUF|RON|ILS|AED|TWD|PHP|IDR|MYR|VND")
 #: Symbols that go BEFORE the number. Longest first: "US$" must win over
 #: "S$" (Singapore), which must win over "$" (bug 109 -- every prefixed
 #: dollar, R$ C$ A$ HK$ NZ$ S$ MX$, was read as USD). The lookbehind keeps
 #: "ABC$5" from being C$5.
-_PRE_SYMS = (r"US\$|CA\$|C\$|AU\$|A\$|HK\$|NZ\$|S\$|MX\$|R\$|\$|\u20ac|\u00a3|\u00a5"
+_PRE_SYMS = (r"US\$|CA\$|C\$|AU\$|A\$|HK\$|NZ\$|S\$|MX\$|R\$|SFr\.?|\$|\u20ac|\u00a3|\u00a5"
              r"|\u20b9|Rs\.?|\u20a9|\u20ba|\u20bd|\u0e3f")
 #: Symbols that go AFTER the number ("1.299,00 \u20ac", "12 z\u0142", "12800\u5186").
 _POST_SYMS = r"\$|\u20ac|\u00a3|\u00a5|z\u0142|K\u010d|\u5186|\u20b9|\u20a9|\u20ba|\u20bd|\u0e3f"
@@ -211,6 +211,7 @@ _CUR_BY_SYM = {
     "\u20ac": "EUR", "\u00a3": "GBP", "\u00a5": "JPY", "\u5186": "JPY",
     "\u20b9": "INR", "RS": "INR", "RS.": "INR", "\u20a9": "KRW", "\u20ba": "TRY",
     "\u20bd": "RUB", "\u0e3f": "THB", "Z\u0141": "PLN", "K\u010c": "CZK",
+    "SFR": "CHF", "SFR.": "CHF",
 }
 
 
@@ -232,7 +233,8 @@ def _amount(num: str) -> float | None:
     read 15 and Magento's "1299.0000" read 12,990,000). Anything else --
     "12.3.4.5" (a version), "1,,,2" -- is not an amount at all.
     """
-    parts = re.split(r"[\u00a0\u202f '\u2019]+", num.strip())
+    cleaned = re.sub(r"[.,][-\u2013\u2014]\s*$", "", num.strip())
+    parts = re.split(r"[\u00a0\u202f '\u2019]+", cleaned)
     if len(parts) > 1:
         # Space/apostrophe grouping is a THOUSANDS separator or nothing: the
         # groups must be threes behind a short head ("1 299,00", "12 345",
@@ -293,6 +295,33 @@ def parse_price(text: str) -> Price:
     return Price(amount=value, currency=cur, raw=m.group(0))
 
 
+_SNIPPET_NON_OFFER_RES = (
+    # Shipping / delivery thresholds ("Free standard shipping with $35 orders.")
+    re.compile(r"\b(?:free\s+(?:[\w-]+\s+){0,2}(?:shipping|delivery)|shipping|delivery)\b[^.!?;]{0,60}", re.I),
+    re.compile(r"\b(?:orders?\s+(?:over|of|above|from)|with)\s+[^\s]{0,6}\d[\d.,]*\s*(?:orders?\b|\+)", re.I),
+    # Savings / discount / rebate claims ("Save $52", "$50 off")
+    re.compile(r"\b(?:save(?:\s+up\s+to)?|discount(?:\s+of)?|rebate)\s+[^\s.!?;]{1,20}", re.I),
+    re.compile(r"(?:[$€£¥₹₩₺₽฿]|(?:" + _CODES + r")\s*)\s*" + _NUM + r"\s+off\b", re.I),
+    # Installment / financing teasers ("$29/mo", "$15 per month")
+    re.compile(r"(?:[$€£¥₹₩₺₽฿]|(?:" + _CODES + r")\s*)\s*" + _NUM + r"\s*(?:/|\s+per\s+|\s+a\s+)(?:mo|month|wk|week)\b", re.I),
+)
+
+
+def snippet_offer_price(text: str) -> Price:
+    """Pull a plausible product offer price from a search snippet.
+
+    Strips shipping thresholds, discount/savings claims, and monthly financing
+    teasers before calling :func:`parse_price` so phrases like "Free standard
+    shipping with $35 orders" never price a $399 product at $35.
+    """
+    if not text:
+        return Price()
+    cleaned = text
+    for rx in _SNIPPET_NON_OFFER_RES:
+        cleaned = rx.sub(" ", cleaned)
+    return parse_price(cleaned)
+
+
 def _iter_ld(html: str):
     """Yield every JSON-LD object on the page, flattening @graph and arrays."""
     for blob in _LD_RE.findall(html):
@@ -347,7 +376,7 @@ _META_CURRENCY = re.compile(
 )
 
 
-def price_from_offer(offer: dict) -> Price:
+def price_from_offer(offer: dict, *, default_currency: str = "USD") -> Price:
     """Read a price out of a schema.org offer, however it chose to nest it.
 
     Retailers disagree about where the number goes: directly on the offer, in a
@@ -378,7 +407,10 @@ def price_from_offer(offer: dict) -> Price:
     # A currency is a 3-letter ISO code or it is nothing (bug 110: a list
     # became "['U", "US DOLLARS" became "US ").
     cur = str(_first(offer.get("priceCurrency")) or _first(spec.get("priceCurrency")) or "").strip().upper()
-    currency = cur if re.fullmatch(r"[A-Z]{3}", cur) else "USD"
+    fallback_cur = str(default_currency or "USD").strip().upper()
+    if not re.fullmatch(r"[A-Z]{3}", fallback_cur):
+        fallback_cur = "USD"
+    currency = cur if re.fullmatch(r"[A-Z]{3}", cur) else fallback_cur
     if raw in ("", None):
         return Price(currency=currency)
     if isinstance(raw, (int, float)):
@@ -390,7 +422,7 @@ def price_from_offer(offer: dict) -> Price:
     return parse_price(str(raw))
 
 
-def price_from_meta(html: str) -> Price:
+def price_from_meta(html: str, *, default_currency: str = "USD") -> Price:
     """Last-resort price scrape from meta tags and inline JSON.
 
     Plenty of product pages ship a Product JSON-LD block with no price in it --
@@ -403,7 +435,10 @@ def price_from_meta(html: str) -> Price:
     cur_m = _META_CURRENCY.search(head)
     if cur_m is None and end is not None and ("priceCurrency" in html or "price:currency" in html):
         cur_m = _META_CURRENCY.search(html)
-    currency = cur_m.group(1).upper() if cur_m else "USD"
+    fallback_cur = str(default_currency or "USD").strip().upper()
+    if not re.fullmatch(r"[A-Z]{3}", fallback_cur):
+        fallback_cur = "USD"
+    currency = cur_m.group(1).upper() if cur_m else fallback_cur
     for i, rx in enumerate(_META_PRICE):
         if i < 3:
             m = rx.search(head)
@@ -424,7 +459,49 @@ def price_from_meta(html: str) -> Price:
     return Price(currency=currency)
 
 
-def items_from_html(html: str, url: str, source: str = "") -> list[Item]:
+_STALE_AVAILABILITY = {
+    "outofstock": "OutOfStock",
+    "soldout": "OutOfStock",
+    "discontinued": "Discontinued",
+}
+
+
+def _availability_name(raw: Any) -> str:
+    """Canonical unavailable state from schema.org or storefront state values."""
+    raw = _first(raw)
+    if isinstance(raw, dict):
+        raw = raw.get("name") or raw.get("value") or raw.get("status")
+    if not isinstance(raw, str):
+        return ""
+    key = re.sub(r"[^a-z]", "", raw.rsplit("/", 1)[-1].lower())
+    return _STALE_AVAILABILITY.get(key, "")
+
+
+def _declared_unavailability(node: dict) -> str:
+    """Read explicit stock flags without guessing from a missing offer."""
+    if not isinstance(node, dict):
+        return ""
+    km = _key_map(node)
+    for key in ("availability", "availabilitystatus", "stockstatus", "stockstate"):
+        stale = _availability_name(km.get(key))
+        if stale:
+            return stale
+    for key in ("canaddtocart", "available", "instock", "orderable", "purchasable", "buyable"):
+        value = _first(km.get(key))
+        if value is False or (
+            isinstance(value, str) and value.strip().lower() in {"0", "false", "no"}
+        ):
+            return "OutOfStock"
+    return ""
+
+
+def _is_stale_availability(value: str) -> bool:
+    return bool(_availability_name(value))
+
+
+def items_from_html(
+    html: str, url: str, source: str = "", *, default_currency: str = "USD"
+) -> list[Item]:
     """Extract product/offer records from schema.org JSON-LD.
 
     Covers the shapes that actually appear in the wild: Product with an offer,
@@ -439,12 +516,13 @@ def items_from_html(html: str, url: str, source: str = "") -> list[Item]:
     # category/ItemList page it stamped that one meta price on EVERY
     # priceless product (bug 59) -- and merge_items would then rank them by
     # a price none of them has.
-    meta_price = price_from_meta(html) if len(nodes) == 1 else None
+    page_currency = _page_currency(html) or default_currency
+    meta_price = price_from_meta(html, default_currency=page_currency) if len(nodes) == 1 else None
     for node in nodes:
         offer = _first(node.get("offers")) or {}
         if not isinstance(offer, dict):
             offer = {}
-        price = price_from_offer(offer)
+        price = price_from_offer(offer, default_currency=page_currency)
         if price.amount is None and meta_price is not None:
             price = meta_price
 
@@ -476,7 +554,11 @@ def items_from_html(html: str, url: str, source: str = "") -> list[Item]:
             price=price,
             brand=str(brand or "")[:120],
             seller=str(seller or "")[:120],
-            availability=str(offer.get("availability") or "").rsplit("/", 1)[-1],
+            availability=(
+                _declared_unavailability(node)
+                or _declared_unavailability(offer)
+                or str(offer.get("availability") or "").rsplit("/", 1)[-1]
+            ),
             condition=str(offer.get("itemCondition") or "").rsplit("/", 1)[-1],
             image=str(image)[:500],
             source=source,
@@ -610,6 +692,613 @@ def identity_for(*, gtin: str = "", mpn: str = "", brand: str = "", title: str =
     # generation that separates iPhone 14 Pro from 15 Pro (bug 57b).
     keep = [w[:40] for w in words if len(w) >= 3 or w.isdigit()][:6]
     return "slug:" + "-".join(sorted(keep)) if keep else ""
+
+
+# ── detail-page offers from embedded state and visible price DOM ─────────────
+# Real retail detail pages frequently ship no Product JSON-LD and no og:price:
+# the buybox price lives in price-class markup or in a hydration state blob.
+# Everything below is site-agnostic and anchored on two gates before any price
+# is believed: the URL/meta says one-product detail page, and the candidate's
+# own title matches the page title (so a related-items carousel never lends
+# its price to the product on the page).
+
+_DETAIL_MAX_HTML = 8 * 1024 * 1024
+_DETAIL_MAX_SOURCES = 24
+_DETAIL_MAX_DEPTH = 24
+_DETAIL_MAX_VISITS = 80_000
+_DETAIL_MAX_CANDIDATES = 64
+_DETAIL_MAX_ITEMS = 10
+_DETAIL_MIN_JSON = 32
+
+_DETAIL_STRONG_MARKERS = (
+    "/dp/", "/gp/product/", "/ip/", "/itm/", "/-/a-", "/product/", "/products/",
+    "/produkt/", "/produkte/", "/produit/", "/producto/", "/prodotto/",
+    "/artikeldetails/", "/item/", "/pdp/", "/offersofproduct/",
+)
+_DETAIL_WEAK_MARKERS = ("/p/", "/pd/", "/buy/", "/shop/", "/artikel/", "/site/", "/a/")
+_DETAIL_NON_PRODUCT = (
+    "/s?", "/search", "/b/", "/category", "/categories", "/collections", "/browse",
+    "/suche", "/produktsuche", "/recherche", "/buscar", "/liste/", "/cat/",
+    "/kategorie/", "/productcategory", "/cart", "/checkout", "/wishlist",
+)
+_DETAIL_ID_PATH = re.compile(r"(?:\d{5,}|\bA-\d{4,}|\d{6,}\.html?$)", re.I)
+_DETAIL_MIXED_ID = re.compile(
+    r"(?<![a-z0-9])(?=[a-z0-9-]{6,}(?:/|$))(?=[a-z0-9-]*[a-z])"
+    r"(?=[a-z0-9-]*\d[a-z0-9-]*\d[a-z0-9-]*\d[a-z0-9-]*\d)[a-z0-9-]+(?=/|$)",
+    re.I,
+)
+_OG_PRODUCT = re.compile(r'<meta[^>]+(?:property|name)=["\']og:type["\'][^>]*>', re.I)
+_OG_CONTENT = re.compile(r'content=["\']([^"\']+)["\']', re.I)
+
+_DETAIL_STOP = frozenset(_STOP | _SITE_WORDS | {
+    "www", "amazon", "walmart", "target", "mediamarkt", "bestbuy", "ebay",
+    "de", "en", "uk", "eu", "eur", "usd", "gbp", "preis", "price", "prices",
+    "angebot", "offer", "offers", "gmbh", "ltd", "inc", "llc", "shop",
+})
+_H1_RE = re.compile(r"<h1\b[^>]*>(.*?)</h1\s*>", re.I | re.S)
+
+_PRICE_KEY_ORDER = (
+    "price", "pricestring", "currentprice", "saleprice", "finalprice", "offerprice",
+    "sellingprice", "buynowprice", "lowprice", "minprice", "formattedprice",
+    "formattedcurrentprice", "displayprice", "priceformatted", "highprice",
+)
+_PRICE_CONTAINER_KEYS = ("priceinfo", "pricing", "pricedetails", "prices", "pricespecification")
+_OFFER_KEYS = ("offers", "offer", "aggregateoffer")
+_PRICE_VALUE_KEYS = (
+    "price", "pricestring", "value", "amount", "amountinclusive", "currentprice", "current",
+    "finalprice", "saleprice", "lowprice", "minprice", "formatted",
+    "formattedcurrentprice", "formattedprice", "priceformatted",
+)
+_CUR_FIELD_KEYS = ("pricecurrency", "currency", "currencycode")
+_OFFER_TYPES = frozenset({"offer", "aggregateoffer"})
+_PRODUCT_TYPES = frozenset({"product", "productgroup", "individualproduct", "vehicle"})
+_TITLE_KEYS = ("name", "title", "productname", "producttitle", "displayname")
+# Parent keys whose subtree describes other products, never the detail page's
+# own offer. Applies to key shapes across storefronts, not merchant identities.
+_UNRELATED_STATE_KEYS = frozenset({
+    "related", "relateditems", "relatedproducts", "recommendations", "recommended",
+    "recommendeditems", "recommendedproducts", "carousel", "carousels", "similar",
+    "similaritems", "similarproducts", "sponsored", "crosssell", "upsell", "alsobought",
+    "bundle", "bundles", "comparison", "searchresults", "productgrid", "listinggrid",
+})
+_UNRELATED_STATE_MARKERS = (
+    "related", "recommend", "carousel", "similar", "sponsored", "crosssell", "upsell", "alsobought",
+)
+
+
+def _valid_iso_cur(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    return s if re.fullmatch(r"[A-Z]{3}", s) else ""
+
+
+def _key_map(d: dict) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in d.items():
+        nk = _norm(k)
+        if nk not in out:
+            out[nk] = v
+    return out
+
+
+def _cur_hint(d: dict, km: dict | None = None) -> str:
+    km = km if km is not None else _key_map(d)
+    for ck in _CUR_FIELD_KEYS:
+        cur = _valid_iso_cur(_first(km.get(ck)))
+        if cur:
+            return cur
+    sym = km.get("currencysymbol")
+    if isinstance(sym, str) and sym.strip():
+        s = sym.strip()
+        if s != "$":
+            return _sym_currency(s)
+    return ""
+
+
+def _clean_text(raw: Any, limit: int = 400) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = re.sub(r"\s+", " ", html_mod.unescape(re.sub(r"<[^>]+>", " ", raw))).strip()
+    return s[:limit]
+
+
+def _detail_title_text(html: str, title: str) -> str:
+    t = _clean_text(title, 300) if title else ""
+    if not t:
+        t = title_of(html)
+    if not t:
+        m = _H1_RE.search(html[:2_000_000])
+        if m:
+            t = _clean_text(m.group(1), 300)
+    return t
+
+
+def _has_detail_id(path: str) -> bool:
+    return bool(_DETAIL_ID_PATH.search(path) or _DETAIL_MIXED_ID.search(path))
+
+
+def _is_detail_context(url: str, html: str) -> bool:
+    head_end = _HEAD_END.search(html)
+    head = html[:head_end.start()] if head_end is not None else html[:300_000]
+    for m in _OG_PRODUCT.finditer(head):
+        cm = _OG_CONTENT.search(m.group(0))
+        if cm and cm.group(1).lower().startswith("product"):
+            return True
+    if not url:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    path = parts.path.lower()
+    query = parts.query.lower()
+    if len(path) <= 8 and not _has_detail_id(path):
+        return False
+    if any(h in path for h in _DETAIL_NON_PRODUCT):
+        return False
+    if any(mk in path for mk in _DETAIL_STRONG_MARKERS):
+        return True
+    if any(mk in path for mk in _DETAIL_WEAK_MARKERS) and _has_detail_id(path):
+        return True
+    if _has_detail_id(path):
+        return True
+    return bool(re.search(r"(?:productid|sku|itemid)=\w{4,}", query))
+
+
+def _title_match(cand: str, page_title: str) -> bool:
+    """Does ``cand`` name the product named by ``page_title``?
+
+    Matches on a shared distinctive prefix, or substantial overlap of
+    non-stopword tokens (so minor retailer suffixes and word order differ
+    without letting "Sony WH-1000XM5 Carrying Case" pass for the headphones).
+    """
+    if not cand or not page_title:
+        return False
+    c_toks = list(dict.fromkeys(w for w in re.findall(r"[^\W_]+", cand.lower())
+                                if w not in _DETAIL_STOP))[:30]
+    p_all = re.findall(r"[^\W_]+", page_title.lower())
+    if not c_toks or not p_all:
+        return False
+    c_join = re.sub(r"[^a-z0-9]", "", cand.lower())
+    p_join = re.sub(r"[^a-z0-9]", "", page_title.lower())
+    if len(c_join) >= 8 and c_join[:32] in p_join:
+        return True
+    p_toks = set(p_all)
+    common = sum(1 for t in c_toks if t in p_toks or (len(t) >= 5 and t in p_join))
+    if len(c_toks) <= 3:
+        return common == len(c_toks)
+    return common >= 2 and common / len(c_toks) >= 0.65
+
+
+def _coerce_embedded_price(v: Any, cur_hint: str, default_currency: str,
+                          depth: int = 0) -> Price:
+    """A numeric, display-string or nested ``{value/amount/price}`` price."""
+    default_cur = _valid_iso_cur(default_currency) or "USD"
+    cur = _valid_iso_cur(cur_hint) or default_cur
+    if isinstance(v, bool) or v is None:
+        return Price(currency=default_cur)
+    if isinstance(v, (int, float)):
+        f = float(v)
+        if 0 < f < 10_000_000:
+            return Price(amount=f, currency=cur, raw=str(v))
+        return Price(currency=cur)
+    if isinstance(v, str):
+        s = v.strip()
+        if not s or len(s) > 80 or s.startswith(("http", "{", "[")):
+            return Price(currency=cur)
+        p = parse_price(s)
+        if p.amount is not None and 0 < p.amount < 10_000_000:
+            return Price(amount=p.amount, currency=p.currency or cur, raw=s)
+        digits = re.sub(r"[^\d.,\u00a0\u202f ']", "", s)
+        amt = _amount(digits) if digits else None
+        if amt is not None and 0 < amt < 10_000_000:
+            return Price(amount=amt, currency=cur, raw=s)
+        return Price(currency=cur)
+    if isinstance(v, dict) and depth < 5:
+        km = _key_map(v)
+        sub_cur = _cur_hint(v, km) or cur
+        for pk in _PRICE_VALUE_KEYS:
+            if pk in km and km[pk] is not None:
+                got = _coerce_embedded_price(km[pk], sub_cur, default_cur, depth + 1)
+                if got.amount is not None:
+                    return got
+    return Price(currency=cur)
+
+
+def _embedded_price(d: dict, default_currency: str, depth: int = 0) -> Price:
+    """Price from an Offer, AggregateOffer or product-ish dict, following
+    ``offers``/``offer`` and nested ``priceInfo``/``priceSpecification`` shapes."""
+    if not isinstance(d, dict) or depth > 5:
+        return Price(currency=default_currency)
+    km = _key_map(d)
+    cur = _cur_hint(d, km) or default_currency
+    for ok in _OFFER_KEYS:
+        ov = km.get(ok)
+        offers = ov if isinstance(ov, list) else [ov]
+        for one in offers[:8]:
+            if isinstance(one, dict):
+                got = _embedded_price(one, cur, depth + 1)
+                if got.amount is not None:
+                    return got
+    for pk in _PRICE_KEY_ORDER:
+        if pk in km and km[pk] is not None:
+            got = _coerce_embedded_price(km[pk], cur, default_currency, depth)
+            if got.amount is not None:
+                return got
+    for ck in _PRICE_CONTAINER_KEYS:
+        cv = km.get(ck)
+        items = cv if isinstance(cv, list) else [cv]
+        for one in items[:5]:
+            if isinstance(one, dict):
+                got = _embedded_price(one, cur, depth + 1)
+                if got.amount is not None:
+                    return got
+    return Price(currency=cur)
+
+
+def _node_title(node: dict, is_offer: bool) -> str:
+    km = _key_map(node)
+    for nk in _TITLE_KEYS:
+        v = _first(km.get(nk))
+        if isinstance(v, dict):
+            v = v.get("text") or v.get("name") or v.get("value")
+        t = _clean_text(v)
+        if t and not t.lower().startswith(("http://", "https://")):
+            return t
+    if is_offer:
+        for ik in ("itemOffered", "item_offered", "item"):
+            sub = km.get(_norm(ik))
+            if isinstance(sub, dict):
+                t = _node_title(sub, False)
+                if t:
+                    return t
+    return ""
+
+
+def _brand_of(node: dict) -> str:
+    b = _first(node.get("brand")) or node.get("manufacturer")
+    if isinstance(b, dict):
+        b = b.get("name")
+    return _clean_text(b, 120) if isinstance(b, str) else ""
+
+
+def _embedded_items(html: str, url: str, page_title: str, default_currency: str,
+                    source: str) -> list[Item]:
+    from .net.embedded import _SKIP_KEYS, _sources
+
+    found: list[Item] = []
+    seen_keys: set[tuple] = set()
+    visits = 0
+    candidates = 0
+
+    for _label, root in _sources(html[:_DETAIL_MAX_HTML],
+                                 min_json_bytes=_DETAIL_MIN_JSON,
+                                 max_sources=_DETAIL_MAX_SOURCES):
+        stack: list[tuple[Any, int, bool, str]] = [(root, 0, False, "")]
+        while stack:
+            node, depth, unrelated, inherited_availability = stack.pop()
+            visits += 1
+            if visits > _DETAIL_MAX_VISITS or len(found) >= _DETAIL_MAX_ITEMS:
+                break
+            if depth > _DETAIL_MAX_DEPTH or unrelated:
+                continue
+            if isinstance(node, list):
+                for child in reversed(node[:200]):
+                    if isinstance(child, (dict, list)):
+                        stack.append((child, depth + 1, False, inherited_availability))
+                continue
+            if not isinstance(node, dict):
+                continue
+
+            types = _types(node)
+            is_prod = bool(types & _PRODUCT_TYPES)
+            is_offer = bool(types & _OFFER_TYPES)
+            needs_km = is_prod or is_offer or any(
+                k in node for k in ("offers", "offer", "name", "title")
+            ) or any(_norm(k) in _TITLE_KEYS or _norm(k) in _PRICE_KEY_ORDER for k in node)
+            km = _key_map(node) if needs_km else {}
+            name = _node_title(node, is_offer) if km else ""
+
+            offerish = ("offers" in km or "offer" in km or "aggregateoffer" in km)
+            priceish = offerish or any(pk in km for pk in _PRICE_KEY_ORDER) \
+                or any(ck in km for ck in _PRICE_CONTAINER_KEYS)
+            # Stock flags inherit only from product/offer containers. A wrapper's
+            # unrelated filter flag must not override a live nested offer.
+            node_availability = inherited_availability
+            if is_prod or is_offer or offerish:
+                node_availability = _declared_unavailability(node) or inherited_availability
+            # A named product/offer that is NOT this page's product owns its
+            # subtree: its offers and prices belong to that other product.
+            if name and (is_prod or offerish or priceish) and not _title_match(name, page_title):
+                if is_prod or offerish or (name and priceish):
+                    continue
+
+            item_price = None
+            matched = bool(name and _title_match(name, page_title))
+            bare_offer = (not name and (is_offer or offerish))
+            if (is_prod or is_offer or priceish) and (matched or bare_offer):
+                candidates += 1
+                if candidates <= _DETAIL_MAX_CANDIDATES:
+                    p = _embedded_price(node, default_currency)
+                    if p.amount is not None and (name or page_title):
+                        if matched or bare_offer:
+                            item_price = (name or page_title, p)
+            if item_price is not None:
+                title_out, p = item_price
+                own = _item_url(_first(node.get("url")), url)
+                offer = _first(node.get("offers"))
+                if not isinstance(offer, dict):
+                    offer = node if is_offer else {}
+                brand = _brand_of(node)
+                img = _first(node.get("image"))
+                if isinstance(img, dict):
+                    img = img.get("url") or img.get("contentUrl") or ""
+                gtin = str(_first(node.get("gtin13") or node.get("gtin14") or node.get("gtin")
+                                  or node.get("upc")) or "")
+                mpn = str(_first(node.get("mpn")) or "")
+                ident = identity_for(gtin=gtin, mpn=mpn, brand=brand,
+                                     title=title_out, url=own or url)
+                key = (ident or title_out.lower(), round(p.amount, 4), p.currency)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    seller = offer.get("seller")
+                    if isinstance(seller, dict):
+                        seller = seller.get("name", "")
+                    found.append(Item(
+                        title=title_out[:400],
+                        url=own or url,
+                        price=p,
+                        brand=brand,
+                        seller=_clean_text(seller, 120) if isinstance(seller, str) else "",
+                        availability=(
+                            _declared_unavailability(offer)
+                            or str(offer.get("availability") or "").rsplit("/", 1)[-1][:80]
+                            or node_availability
+                        ),
+                        condition=str(offer.get("itemCondition") or offer.get("condition") or "").rsplit("/", 1)[-1][:80],
+                        image=_clean_text(img, 500) if isinstance(img, str) else "",
+                        source=source,
+                        identity=ident,
+                    ))
+
+            pushed = 0
+            for k, v in node.items():
+                ks = str(k)
+                if ks in _SKIP_KEYS or _TRACKING.search(ks):
+                    continue
+                if ks in ("offers", "offer"):
+                    # Offer subtrees were already read into this node's price.
+                    if item_price is None and isinstance(v, (dict, list)):
+                        stack.append((v, depth + 1, False, node_availability))
+                    continue
+                normalized_key = _norm(ks)
+                child_unrelated = (
+                    normalized_key in _UNRELATED_STATE_KEYS
+                    or any(marker in normalized_key for marker in _UNRELATED_STATE_MARKERS)
+                )
+                if isinstance(v, dict):
+                    stack.append((v, depth + 1, child_unrelated, node_availability))
+                    pushed += 1
+                elif isinstance(v, list):
+                    stack.append((v, depth + 1, child_unrelated, node_availability))
+                    pushed += 1
+                if pushed >= 80:
+                    break
+        if len(found) >= _DETAIL_MAX_ITEMS or visits > _DETAIL_MAX_VISITS:
+            break
+    return found[:_DETAIL_MAX_ITEMS]
+
+
+#: Ancestors/regions that hold other products or chrome rather than the page's offer.
+_DOM_BAD_CTX = re.compile(
+    r"(?:carousel|related|recommend|similar|sponsored|also[-_ ]?bought|alsobought|"
+    r"cross[-_ ]?sell|upsell|bundle|footer|header|search[-_ ]?results|product[-_ ]?grid|"
+    r"listing[-_ ]?grid|widget|comparison)", re.I,
+)
+_DOM_BAD_PRICE = re.compile(
+    r"(?:shipping|delivery|list[-_ ]?price|was[-_ ]?price|original[-_ ]?price|compare[-_ ]?at|"
+    r"strike|saving|discount|installment|monthly|per[-_ ]?month|rrp|symbol|fraction|whole|pricing)", re.I,
+)
+_SEMANTIC_PRICE_CLS = re.compile(
+    r"(?:^|[\s_\-])(?:[\w\-]*?)?price(?:s)?(?:$|[\s_\-])|price(?:value|block|now|box)", re.I,
+)
+_CUR_ATTRS = ("data-currency-code", "data-currency", "currency", "itemprop")
+
+
+def _dom_currency(node: Any, default_currency: str) -> str:
+    cur = node
+    for _ in range(5):
+        if cur is None:
+            break
+        attrs = getattr(cur, "attributes", None) or {}
+        for ak in _CUR_ATTRS:
+            if ak == "itemprop":
+                if attrs.get("itemprop") == "priceCurrency":
+                    v = _valid_iso_cur(attrs.get("content") or attrs.get("value"))
+                    if v:
+                        return v
+                continue
+            v = _valid_iso_cur(attrs.get(ak))
+            if v:
+                return v
+        cur = getattr(cur, "parent", None)
+    try:
+        sib = node.parent.css_first('[itemprop="priceCurrency"]') if node.parent is not None else None
+        if sib is not None:
+            v = _valid_iso_cur(sib.attributes.get("content") or sib.text())
+            if v:
+                return v
+    except Exception:
+        pass
+    return default_currency
+
+
+def _in_non_main_region(node: Any) -> bool:
+    cur = node
+    for _ in range(10):
+        if cur is None:
+            break
+        tag = (getattr(cur, "tag", "") or "").lower()
+        if tag in ("aside", "header", "footer", "nav"):
+            return True
+        attrs = getattr(cur, "attributes", None) or {}
+        blob = f"{attrs.get('id', '')} {attrs.get('class', '')} {attrs.get('data-testid', '')}"
+        if blob.strip() and (_DOM_BAD_CTX.search(blob) or re.search(r"(?:^|\s)(?:menu|nav)(?:\s|$)", blob, re.I)):
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _price_from_text(raw: str, currency: str, default_currency: str) -> Price:
+    txt = re.sub(r"\s+", " ", raw or "").strip()
+    if not txt or len(txt) > 120:
+        return Price()
+    p = parse_price(txt)
+    if p.amount is not None and 0 < p.amount < 10_000_000:
+        # A bare currency code on the element (data-currency=EUR) overrides USD default
+        # only when text itself carried no currency code/symbol of its own.
+        has_sym = bool(re.search(r"[$€£¥₹₩₺₽]|\b(?:USD|EUR|GBP|CHF)\b", txt, re.I))
+        cur = p.currency if has_sym else (_valid_iso_cur(currency) or default_currency)
+        return Price(amount=p.amount, currency=cur or p.currency, raw=txt[:80])
+    digits = re.sub(r"[^\d.,\u00a0\u202f ']", "", txt)
+    amt = _amount(digits) if digits else None
+    if amt is not None and 0 < amt < 10_000_000:
+        return Price(amount=amt, currency=_valid_iso_cur(currency) or default_currency, raw=txt[:80])
+    return Price()
+
+
+def _price_from_visible_dom(html: str, default_currency: str) -> Price:
+    default_cur = _valid_iso_cur(default_currency) or "USD"
+    try:
+        from selectolax.parser import HTMLParser
+    except Exception:
+        return Price()
+    try:
+        tree = HTMLParser(html[:_DETAIL_MAX_HTML])
+    except Exception:
+        return Price()
+
+    groups = (
+        ("itemprop", "[itemprop='price']"),
+        ("aprice", ".a-price"),
+        ("dataprice", "[data-price]"),
+        ("ids", "#priceblock_ourprice, #priceblock_dealprice"),
+        ("cls", "[class*='price'], [id*='price']"),
+    )
+    for kind, sel in groups:
+        try:
+            nodes = tree.css(sel)
+        except Exception:
+            continue
+        checked = 0
+        for n in nodes:
+            checked += 1
+            if checked > 160:
+                break
+            if _in_non_main_region(n):
+                continue
+            attrs = n.attributes or {}
+            own_id_cls = f"{attrs.get('id', '')} {attrs.get('class', '')}"
+            raw = ""
+            cur = _dom_currency(n, default_cur)
+            if kind == "itemprop":
+                raw = attrs.get("content") or n.text()
+            elif kind == "aprice":
+                if _DOM_BAD_PRICE.search(own_id_cls):
+                    continue
+                off = n.css_first(".a-offscreen")
+                if off is not None and off.text().strip():
+                    raw = off.text()
+                else:
+                    whole = n.css_first(".a-price-whole")
+                    frac = n.css_first(".a-price-fraction")
+                    if whole is not None:
+                        w_txt = whole.text().strip().rstrip(".,")
+                        f_txt = frac.text().strip() if frac is not None else ""
+                        raw = f"{w_txt}.{f_txt}" if f_txt else w_txt
+                    else:
+                        raw = n.text()
+            elif kind == "dataprice":
+                if _DOM_BAD_PRICE.search(own_id_cls):
+                    continue
+                raw = attrs.get("data-price") or n.text()
+            else:
+                if _DOM_BAD_PRICE.search(own_id_cls) or not _SEMANTIC_PRICE_CLS.search(own_id_cls):
+                    continue
+                raw = attrs.get("content") or n.text()
+            p = _price_from_text(raw, cur, default_cur)
+            if p.amount is not None:
+                return p
+    return Price(currency=default_cur)
+
+
+def embedded_items_from_html(
+    html: str,
+    url: str,
+    title: str = "",
+    default_currency: str = "USD",
+    source: str = "",
+) -> list[Item]:
+    """Product offers from a detail page's embedded JSON state (``__NEXT_DATA__``,
+    ``__PRELOADED_STATE__``, JSON islands, ``window.__X__`` assignments).
+
+    Reuses :func:`searchio.net.embedded._sources` for script/assignment decoding,
+    then walks a bounded slice of the JSON looking for Product/Offer/AggregateOffer
+    and product-shaped records with nested ``price``/``priceString`` shapes.
+    Returns items only when ``url`` is a detail page and the record's title
+    matches the page title (``title`` when given, else ``<title>``/``<h1>``).
+    ``verified`` is left False for the marketplace layer to stamp.
+    """
+    if not html or not url:
+        return []
+    scan = html[:_DETAIL_MAX_HTML]
+    if not _is_detail_context(url, scan):
+        return []
+    page_title = _detail_title_text(scan, title)
+    if not page_title:
+        return []
+    default_cur = _valid_iso_cur(default_currency) or "USD"
+    return _embedded_items(scan, url, page_title, default_cur, source)
+
+
+def price_from_detail_html(
+    html: str,
+    url: str = "",
+    title: str = "",
+    default_currency: str = "USD",
+) -> Price:
+    """The detail page's OWN price from embedded state or visible/microdata DOM.
+
+    Prefers title-matched embedded Product/Offer prices, then visible price
+    elements (``[itemprop=price]``, ``.a-price``/``.a-offscreen``/``.a-price-whole``,
+    ``data-price`` and semantic price class/id outside carousels/nav/footer),
+    with currency taken from the element/ancestors or ``default_currency``.
+    Meta-tag prices (``price_from_meta``) stay a separate fallback for the caller.
+    """
+    default_cur = _valid_iso_cur(default_currency) or "USD"
+    if not html:
+        return Price(currency=default_cur)
+    scan = html[:_DETAIL_MAX_HTML]
+    page_title = _detail_title_text(scan, title)
+    if not _is_detail_context(url, scan):
+        return Price(currency=default_cur)
+    if page_title:
+        items = embedded_items_from_html(scan, url, title=page_title,
+                                         default_currency=default_cur)
+        unavailable = False
+        for it in items:
+            if it.price.amount is not None:
+                if _is_stale_availability(it.availability):
+                    unavailable = True
+                else:
+                    return it.price
+        if unavailable:
+            # A historical/display price on an unavailable product is not a
+            # buyable offer; do not rediscover it through a weaker DOM fallback.
+            return Price(currency=default_cur)
+    dom_price = _price_from_visible_dom(scan, default_cur)
+    if dom_price.amount is not None:
+        return dom_price
+    return Price(currency=default_cur)
 
 
 #: structured_listings: cheap pre-check before any JSON is parsed -- two thirds
@@ -819,6 +1508,13 @@ _NUMBER = re.compile(r"\$?\s*\d[\d,]*(?:\.\d+)?")
 #: (``imvPrice``, ``expectedPrice``), a struck-through original, a payment.
 _PRICE_NOT = re.compile(r"(?:imv|expected|estimat|market|average|avg|typical|fair|original|previous|"
                         r"monthly|payment|downpay|saving|discount|differ|lowest|highest|minimum|maximum)")
+#: Price values, locale-aware: "$1,299.00", "1.299,00 €", "1299,00", "CHF 1'299.-".
+#: Kept apart from _NUMBER, which distance fields still validate against.
+_REC_PRICE = re.compile(
+    r"\s*(?:(?:" + _PRE_SYMS + r"|" + _CODES + r")\s*)?" + _NUM
+    + r"(?:\s*(?:" + _POST_SYMS + r"|" + _CODES + r"))?\s*",
+    re.I,
+)
 #: Distance keys that are a search setting, not how far the item is.
 _DIST_NOT = re.compile(r"(?:search|radius|max|min|nationwide|filter|default|km)")
 def _distance(d: dict, depth: int = 3) -> str:
@@ -848,8 +1544,8 @@ _WRAP_SUFFIX = re.compile(r"(?:dto|info|data|details?|obj(?:ect)?)$")
 def _price_of(v: dict) -> str:
     """The amount in a price/offer object: its plain amount before any
     ``*Price`` sibling, which may be a fee-inclusive total or a base price."""
-    return (_field(v, "price", "current", "amount", "value", "sale", "final", exact=True, valid=_NUMBER)
-            or _field(v, "price", valid=_NUMBER, skip=_PRICE_NOT))
+    return (_field(v, "price", "current", "amount", "value", "sale", "final", exact=True, valid=_REC_PRICE)
+            or _field(v, "price", valid=_REC_PRICE, skip=_PRICE_NOT))
 #: An engine description ("5L V-8 Gas", "315 hp 2.3L I4", "8-Cylinder"), not
 #: a fuel word alone ("Gas") or an id: a shopper filtering on V8 vs I4 needs it.
 _ENGINE = re.compile(r"(?=.{2,60}$).*(?:\d(?:\.\d)?\s*L\b|cyl|\b[VIW]-?\d{1,2}\b|inline|flat-?\d|boxer"
@@ -1093,7 +1789,7 @@ def _packages(obj: dict, name: str = "", depth: int = 2) -> str:
     return "pkgs: " + "; ".join(out[:_MAX_PKGS]) if out else ""
 
 
-def _rec_row(obj: dict, page: str, *, packages: bool | None = None) -> tuple[str, str, bool, tuple]:
+def _rec_row(obj: dict, page: str, *, packages: bool | None = None, page_currency: str = "") -> tuple[str, str, bool, tuple]:
     """(row, key, named, ids) when ``obj`` looks like one listing, else ("",
     "", False, ()); ``named`` is False when the name was only assembled from
     parts, and ``ids`` are the item's identifiers when it carries no link."""
@@ -1116,12 +1812,14 @@ def _rec_row(obj: dict, page: str, *, packages: bool | None = None) -> tuple[str
     # experiment, and a ``"Price": "None"`` beside ``FinalPrice`` is not it.
     # A market estimate beside it is not the price; the asking price may sit
     # in a price child the record also has (``imvPrice`` + ``priceDto``).
-    price = _field(obj, "price", idx=ix, valid=_NUMBER, skip=_PRICE_NOT) or next(
+    price = _field(obj, "price", idx=ix, valid=_REC_PRICE, skip=_PRICE_NOT) or next(
         (amt for k, v in obj.items() if isinstance(v, dict) and _norm(k).startswith(("pric", "offer"))
          and (amt := _price_of(v))), "")
     # ... and zero is a placeholder, not an offer.
-    if price and not price.strip("$ 0.,"):
-        price = ""
+    if price:
+        digits_only = re.sub(r"[^\d.,\u00a0\u202f ']", "", price)
+        if not digits_only or _amount(digits_only) == 0:
+            price = ""
     # The longest is the descriptive title, not a model number.
     name = max((v for nk in _NAME_KEYS for k, ex in ix.get(nk, ()) if ex and not isinstance(obj[k], bool)
                 and not (v := _pick(obj, k)).startswith(("{", "["))), key=len, default="")
@@ -1167,10 +1865,30 @@ def _rec_row(obj: dict, page: str, *, packages: bool | None = None) -> tuple[str
     # Seller/dealer details are commonly one nested object down.
     sub = next((v for k, v in obj.items() if isinstance(v, dict)
                 and _WRAP_SUFFIX.sub("", _norm(k)).endswith(("seller", "dealer", "store", "location"))), {})
-    try:
-        price = f"${float(price.replace(',', '').lstrip('$')):,.0f}" if price else ""
-    except ValueError:
-        pass
+    cur = _field(obj, "pricecurrency", "currency", "currencycode", exact=True, idx=ix)
+    if not cur:
+        cur = next(
+            (str(v.get("priceCurrency") or v.get("currency") or v.get("currencyCode") or "")
+             for k, v in obj.items() if isinstance(v, dict) and _norm(k).startswith(("pric", "offer"))
+             and (v.get("priceCurrency") or v.get("currency") or v.get("currencyCode"))),
+            "",
+        )
+    cur = (cur or page_currency or "").strip().upper()
+    if not (len(cur) == 3 and cur.isalpha()):
+        cur = ""
+    if price:
+        parsed = price_from_offer({"price": price, "priceCurrency": cur or "USD"})
+        val = parsed.amount
+        if val is None:
+            val = _amount(re.sub(r"[^\d.,\u00a0\u202f ']", "", price) or "")
+        if val is not None:
+            use_cur = parsed.currency or cur or "USD"
+            if use_cur and use_cur != "USD":
+                price = _money(Price(amount=val, currency=use_cur))
+            else:
+                price = f"${val:,.0f}"
+        else:
+            price = ""
     miles = _field(obj, "mileage", "odometer", "miles", idx=ix)
     if miles.replace(",", "").isdigit():
         miles = f"{int(miles.replace(',', '')):,} mi"
@@ -1218,7 +1936,7 @@ def _anchors(src: str) -> list[tuple[int, int]]:
 
 
 def _records_in(src: str, page: str, rows: list, done: set, ids: dict | None = None,
-                *, packages: bool | None = None) -> None:
+                *, packages: bool | None = None, page_currency: str = "") -> None:
     """Rows for the innermost listing-shaped object around each anchor key,
     found by decoding outward from the key a bounded number of times. A
     record whose name was only assembled from parts ("CT1000P310SSD5-01")
@@ -1255,7 +1973,7 @@ def _records_in(src: str, page: str, rows: list, done: set, ids: dict | None = N
                     cand, end = _raw_decode_bounded(src, pos)
                 except ValueError:
                     cand, end = None, -1
-                memo[pos] = (_rec_row(cand, page, packages=packages) if isinstance(cand, dict) else None, end)
+                memo[pos] = (_rec_row(cand, page, packages=packages, page_currency=page_currency) if isinstance(cand, dict) else None, end)
             hit, end = memo[pos]
             if end <= a1 or hit is None or not hit[0]:
                 continue
@@ -1397,7 +2115,7 @@ def _fuller_name(name: str, other: str) -> str:
     return name
 
 
-def _escaped_records(html: str, page: str, rows: list, *, packages: bool = True) -> None:
+def _escaped_records(html: str, page: str, rows: list, *, packages: bool = True, page_currency: str = "") -> None:
     """listing_packages: listing records inside JSON that a script carries as
     an escaped string (a streamed app payload: ``push([1,"{\\"vin\\":...}"])``).
     The plain scan cannot decode those, so a page built that way gave rows
@@ -1424,7 +2142,7 @@ def _escaped_records(html: str, page: str, rows: list, *, packages: bool = True)
             except ValueError:
                 continue
             found: list[tuple[str, str]] = []
-            _records_in(plain, page, found, set(), packages=packages)
+            _records_in(plain, page, found, set(), packages=packages, page_currency=page_currency)
             for row, key in found:
                 if not _VIN_ONLY.fullmatch(key):
                     continue
@@ -1447,11 +2165,25 @@ def _escaped_records(html: str, page: str, rows: list, *, packages: bool = True)
                     rows.append((row, key))
 
 
+def _page_currency(html: str) -> str:
+    """Detect a page's declared currency from meta tags or JSON-LD."""
+    end = _HEAD_END.search(html)
+    head = html[:end.start()] if end is not None else html
+    cur_m = _META_CURRENCY.search(head)
+    if cur_m is None and end is not None and ("priceCurrency" in html or "price:currency" in html):
+        cur_m = _META_CURRENCY.search(html)
+    if cur_m:
+        return cur_m.group(1).upper()
+    m = re.search(r'"priceCurrency"\s*:\s*"([A-Za-z]{3})"', html)
+    return m.group(1).upper() if m else ""
+
+
 def _generic_rows(html: str, page: str = "", *, packages: bool | None = None) -> list[tuple[str, str]]:
     from .config import get_settings
 
     rows: list[tuple[str, str]] = []
     done: set[str] = set()
+    page_currency = _page_currency(html)
     s = get_settings()
     use_pkgs = bool(getattr(s, "listing_packages", False)) if packages is None else packages
     card = getattr(s, "listing_card_href", False)
@@ -1466,7 +2198,7 @@ def _generic_rows(html: str, page: str = "", *, packages: bool | None = None) ->
         if not any(t in raw for t in _ANCHOR_TAILS):
             continue
         n = len(rows)
-        _records_in(raw, page, rows, done, ids, packages=use_pkgs)
+        _records_in(raw, page, rows, done, ids, packages=use_pkgs, page_currency=page_currency)
         stop = attrs[i + 1].start() if i + 1 < len(attrs) else len(html)
         # One item from this attribute and no distance in its data: its card
         # may print one ("Duluth, GA (97 mi)").
@@ -1488,9 +2220,9 @@ def _generic_rows(html: str, page: str = "", *, packages: bool | None = None) ->
             row, key = rows[at[0]]
             rows[at[0]] = (f"{row} | {link}", key)
     if any(t in html for t in _ANCHOR_TAILS):
-        _records_in(html, page, rows, done, ids, packages=use_pkgs)
+        _records_in(html, page, rows, done, ids, packages=use_pkgs, page_currency=page_currency)
     if use_pkgs:
-        _escaped_records(html, page, rows, packages=use_pkgs)
+        _escaped_records(html, page, rows, packages=use_pkgs, page_currency=page_currency)
     if ids:
         bare = {key for row, key in rows if not row.rsplit(" | ", 1)[-1].startswith("http")}
         links = _id_links(html, page, {k: v for k, v in ids.items() if k in bare})

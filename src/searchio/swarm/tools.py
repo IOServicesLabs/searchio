@@ -182,6 +182,10 @@ def tool_defs() -> list[dict]:
                         "items": {"type": "string"},
                         "description": "Optional marketplace domains to restrict to.",
                     },
+                    "locale": {
+                        "type": "string",
+                        "description": "Optional market locale such as en-US, en-GB, de-DE, or de-CH.",
+                    },
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -506,8 +510,12 @@ class ToolBridge:
         from ..errors import ProviderError
 
         try:
+            options = {}
+            if str(args.get("locale") or "").strip():
+                options["locale"] = str(args["locale"])[:35]
             items = await self.engine.find_items(
-                str(args.get("query", ""))[:300], domains=args.get("domains") or None
+                str(args.get("query", ""))[:300], domains=args.get("domains") or None,
+                **options,
             )
         except ProviderError as exc:
             # The provider refused (bug 120): say so, with the same

@@ -49,6 +49,39 @@ def _key(url: str, variant: str = "") -> str:
     return hashlib.blake2b(f"{url}|{variant}".encode(), digest_size=16).hexdigest()
 
 
+def _is_wall(value: Any) -> bool:
+    """Classify cached FetchResult-shaped values before storage or serving.
+
+    Persistent volumes outlive the release that wrote them. Reclassification on
+    reads therefore removes rows that became recognizable walls after a block
+    signature was fixed, while ordinary thin pages remain valid cache entries.
+    """
+    if not isinstance(value, dict) or not isinstance(value.get("body"), str):
+        return False
+    from .blocks import classify, is_captcha_url, is_homepage_bounce
+
+    try:
+        status = int(value.get("status") or 200)
+    except (TypeError, ValueError):
+        status = 200
+    headers = value.get("headers") if isinstance(value.get("headers"), dict) else {}
+    verdict = classify(
+        status,
+        headers,
+        value["body"],
+        content_type=str(value.get("content_type") or ""),
+    )
+    final_url = str(value.get("final_url") or value.get("url") or "")
+    return (
+        verdict.blocked
+        # Legacy generic-200 item-not-found shells are no more servable than
+        # walls. Reclassifying on read purges them from persistent volumes.
+        or verdict.reason in ("http_404", "http_410")
+        or (not verdict.ok and is_captcha_url(final_url))
+        or is_homepage_bounce(str(value.get("url") or ""), final_url)
+    )
+
+
 class Cache:
     """TTL cache for fetch results and provider responses.
 
@@ -111,6 +144,18 @@ class Cache:
         if self.errors == 1:
             log.warning("cache %s: %s (%s)", self.path, self.last_error, what)
 
+    def delete(self, url: str, variant: str = "") -> None:
+        """Remove a poisoned entry from both write-behind memory and SQLite."""
+        k = _key(url, variant)
+        self._pending.pop(k, None)
+        if not self._db:
+            return
+        try:
+            with self._db.transaction():
+                self._db.execute("DELETE FROM entries WHERE key = ?", (k,))
+        except sqlite3.Error as exc:
+            self._fail(exc, "poisoned entry delete skipped")
+
     def get(self, url: str, variant: str = "", stale_for: float = 0.0) -> Any | None:
         """The cached value, or None. ``stale_for`` > 0 also accepts an entry
         up to that many seconds past its TTL (stale-while-revalidate)."""
@@ -120,6 +165,9 @@ class Cache:
     def stage_pending(self, url: str, value: Any, variant: str = "") -> None:
         """Record a write-behind entry in memory before the worker thread
         commits it so immediate read-your-own-writes lookups never miss."""
+        if _is_wall(value):
+            self.delete(url, variant)
+            return
         k = _key(url, variant)
         if len(self._pending) >= 256 and k not in self._pending:
             self._pending.pop(next(iter(self._pending)))
@@ -134,6 +182,9 @@ class Cache:
             val, created = pend
             age = max(0.0, time.time() - created)
             if max_age is None or age <= max_age:
+                if _is_wall(val):
+                    self.delete(url, variant)
+                    return None
                 return val, age
         if not self._db:
             return None
@@ -151,7 +202,11 @@ class Cache:
         if max_age is not None and age > max_age:
             return None
         try:
-            return json.loads(self._decode(payload)), age
+            value = json.loads(self._decode(payload))
+            if _is_wall(value):
+                self.delete(url, variant)
+                return None
+            return value, age
         except (json.JSONDecodeError, TypeError, ValueError):
             return None
 
@@ -213,6 +268,9 @@ class Cache:
             return 0
 
     def put(self, url: str, value: Any, variant: str = "", tier: int = 0) -> None:
+        if _is_wall(value):
+            self.delete(url, variant)
+            return
         k = _key(url, variant)
         if not self._db:
             self._pending.pop(k, None)

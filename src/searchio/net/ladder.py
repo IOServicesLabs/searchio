@@ -65,6 +65,7 @@ from ..config import Settings, get_settings
 from ..errors import (
     Blocked,
     NavErrorPage,
+    NotFound,
     RateLimited,
     SearchioError,
     SidecarUnavailable,
@@ -75,7 +76,7 @@ from ..models import FetchResult
 from . import charset as charset_mod
 from . import pdf as pdf_mod
 from . import persona as persona_mod
-from .blocks import _looks_like_challenge, classify
+from .blocks import Verdict, _looks_like_challenge, classify, is_captcha_url, is_homepage_bounce
 from .cache import Cache
 from .clearance import (
     CLEARANCE_COOKIES,
@@ -761,6 +762,15 @@ API_RATES: dict[str, tuple[float, int]] = {
     "api.marginalia.nu": (1.0, 2),
 }
 
+#: Scraped keyless SERP hosts that immediately trip burst-blocking (e.g. DDG
+#: HTTP 202 anomaly-modal) when 2-3 requests fire with zero gap under the
+#: default burst=3. Applied only at ordinary runtime rates so offline tests
+#: with per_domain_rps=1000 stay instant.
+SERP_RATES: dict[str, tuple[float, int]] = {
+    "html.duckduckgo.com": (0.45, 1),
+    "lite.duckduckgo.com": (0.45, 1),
+}
+
 
 #: serp_tier_hints: hosts whose tier 0 (httpx's TLS fingerprint) is walled
 #: on sight, and the tier that passes them. DDG answers httpx with the
@@ -840,6 +850,11 @@ _IN_LOGIN_HOOK: contextvars.ContextVar[bool] = contextvars.ContextVar("searchio_
 #: provider calls; None = wait as long as the limiter says).
 MAX_LIMITER_WAIT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "searchio_max_limiter_wait", default=None)
+#: Set only around a provider's higher-tier continuation of an earlier cheap
+#: attempt. The first permit of each candidate rescue belongs to the same
+#: logical request, so the cheap wall's backoff must not consume its deadline.
+ESCALATION_NO_WAIT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "searchio_escalation_no_wait", default=False)
 #: serp_swr_s for fetches in this context (set by the router around provider
 #: calls only -- a page read never gets a stale body).
 SERP_SWR: contextvars.ContextVar[float] = contextvars.ContextVar("searchio_serp_swr", default=0.0)
@@ -1156,6 +1171,32 @@ _RENDER_COULD_HELP = (
 )
 
 
+def _with_captcha_url(verdict: Verdict, url: str, *, vendor: str = "") -> Verdict:
+    """Overlay a final-URL wall without running the HTML classifier twice."""
+    if verdict.blocked or verdict.ok or not is_captcha_url(url):
+        return verdict
+    return Verdict(
+        False,
+        blocked=True,
+        vendor=verdict.vendor or vendor or None,
+        reason="url:captcha",
+        text_len=verdict.text_len,
+    )
+
+
+def _with_soft_landing(verdict: Verdict, url: str, final_url: str, *, vendor: str = "") -> Verdict:
+    """Reject a homepage bounce without re-running the HTML classifier."""
+    if not verdict.ok or not is_homepage_bounce(url, final_url):
+        return verdict
+    return Verdict(
+        False,
+        blocked=True,
+        vendor=verdict.vendor or vendor or None,
+        reason="soft_landing:homepage",
+        text_len=verdict.text_len,
+    )
+
+
 def _default_engine_binary() -> Path:
     """Resolution order for the se-serve binary, shared by the primary and
     challenge engine clients: explicit env var, then a sibling checkout."""
@@ -1308,6 +1349,9 @@ class Ladder:
         )
         if getattr(self.s, "api_rate_table", False):
             for host, (rps, burst) in API_RATES.items():
+                self.limiter.configure(host, rps=rps, burst=burst)
+        if self.s.per_domain_rps <= 4.0 and self.s.per_domain_burst <= 10:
+            for host, (rps, burst) in SERP_RATES.items():
                 self.limiter.configure(host, rps=rps, burst=burst)
         #: persist_rates: rates learned by earlier processes seed the limiter.
         self._rates = None
@@ -1875,6 +1919,9 @@ class Ladder:
         #: Best 2xx body that failed only a content heuristic, kept as a
         #: fallback so a thin page beats no page.
         best: tuple | None = None
+        #: The latest attempt's conclusive 404/410. A later tier can still pass,
+        #: so the typed terminal error is raised only after the climb settles.
+        not_found: NotFound | None = None
         #: PDF extraction fires at most once per fetch -- every tier downloads
         #: the same bytes, so a failed extract is terminal, not climb-worthy.
         pdf_tried = False
@@ -1900,12 +1947,16 @@ class Ladder:
         tier = 2 if opener else start
         #: escalate_no_wait: the attempt right after a block (the climb to a
         #: better client, or the jar retry) is the SAME logical request; the
-        #: block's backoff governs the host's next fetches, not this one.
-        permit_paid = False
+        #: block's backoff governs the host's next fetches, not this one. A
+        #: provider-level fallback marks its first attempt through the
+        #: task-scoped flag because it begins a new Ladder.fetch call.
+        permit_paid = bool(getattr(self.s, "escalate_no_wait", False) and ESCALATION_NO_WAIT.get())
         #: wall_refund: the limiter's state just before this climb's first
         #: block, handed back if a higher tier then passes.
         wall_snap: tuple[float, float] | None = None
         while tier <= ceiling:
+            # Only the most recent attempt may supply the terminal outcome.
+            not_found = None
             if tier == 2 and getattr(self.s, "skip_dead_tier", False):
                 # skip_dead_tier: a sidecar already found unreachable is
                 # sticky (SidecarClient.available) -- the attempt would fail
@@ -2030,6 +2081,13 @@ class Ladder:
             verdict = classify(
                 status, headers, body, content_type=ctype, min_text=self.s.min_text_chars
             )
+            verdict = _with_captcha_url(verdict, final_url or url, vendor=seen_vendor or "")
+            verdict = _with_soft_landing(verdict, url, final_url or url, vendor=seen_vendor or "")
+            if status == 200 and verdict.reason == "http_404":
+                # A hydrated item-not-found shell can carry a 200 transport
+                # status. Normalize it before the decisive-404 and final-error
+                # paths so the caller sees not-found, never a generic success.
+                status = 404
             seen_vendor = seen_vendor or verdict.vendor
             if (
                 tier == 0
@@ -2215,6 +2273,12 @@ class Ladder:
                 return out
 
             escalations.append(f"tier{tier}:{verdict.reason}")
+            if status in (404, 410) and not verdict.blocked:
+                not_found = NotFound(
+                    final_url or url,
+                    status=status,
+                    escalations=escalations,
+                )
 
             if (
                 getattr(self.s, "embedded_state_rung", False)
@@ -2315,6 +2379,7 @@ class Ladder:
                 blo = body.lower()
                 rescue_worthy = bool(
                     verdict.vendor or seen_vendor
+                    or verdict.reason.startswith(("widget:", "title:", "url:captcha", "soft_landing:"))
                     or _looks_like_challenge(body, low_headers)
                     or any(m in blo for m in _RENDER_COULD_HELP)
                 )
@@ -2473,6 +2538,13 @@ class Ladder:
                 break
 
             advance()
+
+        if not_found is not None:
+            # The latest origin answer is conclusive, even if an earlier cheap
+            # identity was challenged. Do not turn a missing item into a wall,
+            # a thin fallback, or a generic transient failure.
+            self.limiter.record_success(dom)
+            raise not_found
 
         # A block only outranks the thin page when it came from the thin
         # page's own tier or above. A HIGHER tier's 2xx got PAST the wall the
@@ -2672,6 +2744,8 @@ class Ladder:
         tier until its own profile has seen it at all. Once the profile has
         a success or a block, the learned answer (and its probes) rules."""
         hint = SERP_TIER_HINTS.get(dom, 0)
+        if not hint and (dom == "search.yahoo.com" or dom.endswith(".search.yahoo.com")):
+            hint = 1
         if hint <= start or hint > ceiling:
             return start
         p = self.profiles.get(dom)
@@ -2871,7 +2945,7 @@ class Ladder:
 
     #: Block reasons that carry a challenge signature (blocks.classify): the
     #: page served WAS a wall, whether or not a vendor named itself.
-    _WARM_REASONS = ("widget:", "title:", "marker:", "weak:", "edge_ref", "http_503_challenge",
+    _WARM_REASONS = ("widget:", "title:", "url:captcha", "soft_landing:", "marker:", "weak:", "edge_ref", "http_503_challenge",
                      "http_429_challenge", "http_401_challenge", "waf_action:")
 
     def _warm_usable(self, ceiling: int, force_tier: int | None) -> bool:
@@ -2880,6 +2954,7 @@ class Ladder:
         was forced (a tier-0/1 probe asked for exactly that tier's answer)."""
         pool = self.warmpool
         return (pool is not None and bool(getattr(pool, "enabled", False))
+                and not getattr(pool, "unavailable_reason", "")
                 and ceiling >= 2 and force_tier in (None, 2))
 
     def _warm_opens(self, dom: str, ceiling: int, force_tier: int | None,
@@ -2983,6 +3058,8 @@ class Ladder:
                 status, headers, body, ctype, _final = await self._tier2_via(client, url)
             verdict = classify(status, headers, body, content_type=ctype,
                                min_text=self.s.min_text_chars)
+            verdict = _with_captcha_url(verdict, _final or url)
+            verdict = _with_soft_landing(verdict, url, _final or url)
             if verdict.blocked:
                 self._bump("warm_pool_prime_block")
                 return "block"
@@ -3093,6 +3170,8 @@ class Ladder:
                 status, headers, body, ctype, final_url = await self._tier2_via(lease.client, url)
             verdict = classify(status, headers, body, content_type=ctype,
                                min_text=self.s.min_text_chars)
+            verdict = _with_captcha_url(verdict, final_url or url)
+            verdict = _with_soft_landing(verdict, url, final_url or url)
             vendor = verdict.vendor or ""
             if verdict.blocked:
                 outcome = "block"
@@ -3148,7 +3227,9 @@ class Ladder:
                 escalations=esc,
                 rendered=True,
             )
-            if use_cache:
+            if use_cache and verdict.ok:
+                # Thin fallbacks are not cached on the ordinary climb either;
+                # a warm identity must not turn a stub into a persistent page.
                 self._cache_put(url, out.model_dump(exclude={"from_cache"}),
                                 variant=self._cache_variant(rendered), tier=2)
             return out, False
@@ -3674,7 +3755,7 @@ class Ladder:
         except ImportError as exc:
             raise TransientError(f"tier1 unavailable: {exc}") from exc
 
-        if self.s.tier1_pool and getattr(self.s, "tier1_async", True):
+        if getattr(self.s, "tier1_async", False):
             return await self._tier1_async(url, referer=referer, session=session)
 
         def _blocking() -> tuple[int, dict, str, str, str]:
@@ -4311,6 +4392,13 @@ class Ladder:
         wait = getattr(self.s, "tier2_wait_until", "")
         is_engine = getattr(client, "binary", None) is not None
         kw = {"wait_until": wait} if wait and not is_engine else {}
+        if not is_engine:
+            # Generic on-demand challenge clearing. Older sidecars ignore the
+            # additive fields; the engine backend never receives them.
+            kw["auto_clear"] = True
+            kw["auto_clear_budget_ms"] = max(
+                1000, min(10000, int(self.s.tier2_timeout_s * 1000 / 3))
+            )
         nav_ms: int | None = int(self.s.tier2_timeout_s * 1000 / 3)
         if is_engine:
             extra = {}
@@ -4364,8 +4452,14 @@ class Ladder:
         elif await self._challenge_cleared(client, url, res):
             # The first document was the vendor's challenge (403) and the
             # browser then solved it: the reply holds the real page under
-            # the challenge's status. No warm-up, no second navigation.
-            res = {**res, "status": 200}
+            # the challenge's status. No warm-up, no second navigation. A
+            # confirmed item-not-found body keeps its 404 instead of being
+            # stamped as a successful generic landing page.
+            cleared_body = str(res.get("html") or "")
+            not_found = classify(
+                200, {}, cleared_body, min_text=self.s.min_text_chars
+            ).reason == "http_404"
+            res = {**res, "status": 404 if not_found else 200}
             self._bump("tier2_challenge_cleared")
         elif self._sidecar_refused(res) or (
                 getattr(self.s, "tier2_warmup_on_wall", False) and self._wall_page(res)):
@@ -4386,7 +4480,7 @@ class Ladder:
                 # bug 159): the refetch used to navigate "default" again.
                 res = await client.fetch(
                     url, tab_id=tab_id, timeout=self.s.tier2_timeout_s,
-                    timeout_ms=nav_ms, **({"extra": kw["extra"]} if "extra" in kw else {}),
+                    timeout_ms=nav_ms, **kw,
                 )
                 nav_err = _nav_error_landing(res)
                 if nav_err:
@@ -4513,8 +4607,9 @@ class Ladder:
         Read as a refusal it bought an origin visit and a second navigation,
         30 s more for the same page. Accepted only on all of: the script saw
         no wall and judged the page structurally whole, the page classifies
-        as content, and the browser now holds ``cf_clearance`` for the host
-        -- the cookie Cloudflare issues when a challenge is solved.
+        as content (or a confirmed item-not-found), and the browser now holds
+        ``cf_clearance`` for the host -- the cookie Cloudflare issues when a
+        challenge is solved.
         """
         if not getattr(self.s, "tier2_cleared_challenge", False):
             return False
@@ -4523,7 +4618,10 @@ class Ladder:
         if int(res.get("status") or 0) not in (403, 503) or res.get("integrity") != "ok":
             return False
         body = str(res.get("html") or "")
-        if len(body) < 4096 or not classify(200, {}, body, min_text=self.s.min_text_chars).ok:
+        if len(body) < 4096:
+            return False
+        verdict = classify(200, {}, body, min_text=self.s.min_text_chars)
+        if not verdict.ok and verdict.reason != "http_404":
             return False
         try:
             jar = await client.cookies()

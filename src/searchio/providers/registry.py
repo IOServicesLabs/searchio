@@ -11,16 +11,20 @@ from __future__ import annotations
 from ..models import Capability
 from .apis import (
     ArxivProvider,
+    BraveSearchAPI,
     Crossref,
     GitHubRepos,
     HackerNews,
     Marginalia,
     OpenAlex,
+    SerpApiProvider,
+    SerperAPI,
     StackExchange,
+    TavilyAPI,
     Wikipedia,
 )
 from .base import Provider
-from .engines import Bing, DuckDuckGo, SidecarSearch
+from .engines import Bing, DuckDuckGo, SidecarSearch, Yahoo
 from .facebook import FacebookMarketplace
 from .marketplace import MarketplaceItems, SidecarListings
 from .youtube import YouTube
@@ -36,9 +40,15 @@ def default_providers() -> list[Provider]:
     return [
         # Keyless general web
         DuckDuckGo(),
+        Yahoo(),
         Bing(),
         # Keyless general web, opt-in (marginalia_enabled; CC-BY-NC-SA)
         Marginalia(),
+        # Optional official SERP APIs (dormant unless their SEARCHIO_*_KEY is set)
+        BraveSearchAPI(),
+        SerperAPI(),
+        TavilyAPI(),
+        SerpApiProvider(),
         # Keyless structured
         Wikipedia(),
         HackerNews(),

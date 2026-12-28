@@ -37,7 +37,7 @@ _JUNK_PARAMS = {
     "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid",
     "ref", "ref_", "referrer", "source", "spm", "_ga", "igshid", "yclid",
     "ck_subscriber_id", "sc_channel", "sc_campaign", "trk", "trkCampaign",
-    "msockid",
+    "msockid", "srsltid",
 }
 
 #: strip_result_trackers: the subset an engine or ad network stamps on a link
@@ -46,7 +46,7 @@ _JUNK_PARAMS = {
 #: back to read keeps them.
 _CLICK_PARAMS = frozenset({
     "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "msockid", "mc_cid", "mc_eid",
-    "igshid", "yclid", "_ga", "ck_subscriber_id",
+    "igshid", "yclid", "_ga", "ck_subscriber_id", "srsltid",
 })
 
 
@@ -278,10 +278,27 @@ def merge_items(items: list[Item]) -> list[Item]:
     used to headline the row ("$10,000, OutOfStock") and mask a live pricier
     one in ``meta['offers']``. When nothing is live the cheapest stale quote
     still represents the group, honestly marked.
+
+    Item URLs are stripped of click trackers first, then deduped by canonical
+    URL across ALL identities (and urlless rows never share a dedupe key). Otherwise one
+    page with conflicting extracted identities/prices survives once per group
+    and the row offers ITSELF as an alternative seller.
     """
+    def _richness(g: Item) -> tuple:
+        return (g.verified, g.price.amount is not None,
+                not _is_stale(g.availability), g.rating is not None,
+                g.reviews is not None, bool(g.brand), bool(g.image))
+
+    by_url: dict[str, Item] = {}
+    for it in items:
+        it.url = strip_trackers(it.url)
+        key = canonical_url(it.url) if it.url else f"_{id(it)}"
+        if key not in by_url or _richness(it) > _richness(by_url[key]):
+            by_url[key] = it
+
     groups: dict[str, list[Item]] = defaultdict(list)
     loners: list[Item] = []
-    for it in items:
+    for it in by_url.values():
         if it.identity:
             groups[it.identity].append(it)
         else:
@@ -289,23 +306,6 @@ def merge_items(items: list[Item]) -> list[Item]:
 
     out: list[Item] = []
     for identity, group in groups.items():
-        # The same listing can arrive twice in one identity group (sponsored
-        # and organic slots on the same SERP, or two workers fetching the same
-        # page). Without this collapse the loser lands in meta['offers'] and
-        # the row offers ITSELF as an alternative seller -- a nonsense row an
-        # agent will happily quote. Keep the richer copy; first wins ties so
-        # the result is stable.
-        def _richness(g: Item) -> tuple:
-            return (g.price.amount is not None, g.rating is not None,
-                    g.reviews is not None, bool(g.brand), bool(g.image))
-
-        by_url: dict[str, Item] = {}
-        for g in group:
-            key = canonical_url(g.url) if g.url else f"_{id(g)}"
-            if key not in by_url or _richness(g) > _richness(by_url[key]):
-                by_url[key] = g
-        group = list(by_url.values())
-
         priced = [g for g in group if g.price.amount is not None]
         if priced:
             # "Cheapest" only means something within one currency (iteration

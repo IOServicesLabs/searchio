@@ -421,8 +421,8 @@ curl http://127.0.0.1:8080/pool        # the sessions and their state
   pool. Set `-e SEARCHIO_WARM_POOL_SIZE=0` there, or mount the volume.
 - Build note: the browser script comes from the SwarmIO repo. While that
   repo is private, pass a token that can read it as the build secret
-  `swarm_token`. Without it the image builds with no browser tier, and
-  `searchio doctor` says so.
+  `swarm_token`. Strict builds fail when the script or its kernel is absent;
+  an intentional browserless build requires `--build-arg REQUIRE_BROWSER_SIDECAR=0`.
 
 ## 9. Use it from Python
 

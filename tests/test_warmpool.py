@@ -292,6 +292,7 @@ class TestSmallPieces:
             "SWARM_BROWSER_WINDOW_MODE": "offscreen",
             "SWARM_BROWSER_HEADLESS": "",
             "SWARM_BROWSER_HEADFUL_FALLBACK": "0",
+            "SWARM_BROWSER_FETCH_RELAUNCH": "0",
             "SWARM_SIDECAR_MAX_CONCURRENCY": "8",
         }
         assert wp.session_env(s, visible=True)["SWARM_BROWSER_WINDOW_MODE"] == "headful"
@@ -2360,6 +2361,26 @@ class TestProxies:
         assert "warms" not in did and did["pace"] == "1 warms an hour"
         r.now += 3601.0
         assert len((await r.pool.maintain_once())["warms"]) == 2
+
+    async def test_a_stored_egress_label_is_resolved_before_a_cold_lease(self, make):
+        r = make(warm_pool_size=1, warm_pool_proxies=[PROXY])
+        (sid,) = await r.stock(1)
+        stored = r.pool._store.read("SELECT proxy FROM sessions WHERE id = ?", (sid,))
+        assert stored[0][0] == wp.egress_label(PROXY)
+        candidates = r.pool._candidates("shop.example", r.now)
+        assert [s.id for s in candidates] == [sid]
+        assert candidates[0].proxy == PROXY  # never the credential-free storage label
+
+        first = r.clients[0]
+        await r.pool._shut(sid, first, flush=False)
+        lease = await r.pool.acquire("shop.example")
+        assert lease is not None and lease.client is not first
+        assert lease.client.proxy == PROXY
+        await r.pool.release(lease, "neutral")
+
+        # Removing the egress must not turn its old session into a direct read.
+        r.settings.warm_pool_proxies = []
+        assert r.pool._candidates("shop.example", r.now) == []
 
     async def test_a_session_on_a_proxy_no_longer_configured_is_still_shown(self, make):
         r = make(warm_pool_size=2, warm_pool_proxies=[PROXY])

@@ -7,7 +7,8 @@ serve (SERP scraping is not protocol). The provider now branches on
 ``SidecarClient.backend_kind()``: on the engine it realizes the same
 shopping intent with the engine's own primitives (router discovery +
 rendered-page JSON-LD/meta extraction via MarketplaceItems), on patchright
-it keeps the full research pipeline. These tests pin both branches and the
+without prior discovery it keeps the full research pipeline. A fallback with
+prior discovery reuses it on either backend. These tests pin the branches and
 health-probe discrimination, including one wire test against the real
 se-serve binary.
 
@@ -136,8 +137,10 @@ class _FakeLadder:
     def __init__(self, sidecar, html: str) -> None:
         self.sidecar = sidecar
         self.html = html
+        self.calls: list[tuple[str, dict]] = []
 
-    async def fetch(self, url: str):
+    async def fetch(self, url: str, **_kwargs):
+        self.calls.append((url, dict(_kwargs)))
         return SimpleNamespace(body=self.html, final_url=url, tier=2, status=200)
 
 
@@ -185,6 +188,27 @@ async def test_patchright_backend_keeps_the_research_pipeline():
     assert items[0].brand == "Sony"
     assert items[0].verified is True
     assert "backend" not in items[0].meta
+
+
+async def test_scoped_patchright_fallback_reuses_prior_discovery():
+    sc = _FakeSidecar("patchright")
+    lad = _FakeLadder(sc, _PRODUCT_HTML)
+    docs = [
+        Doc(
+            url="http://127.0.0.1:9/dp/B09XS7JWHH",
+            title="Sony WH-1000XM5",
+            snippet="$248",
+            source="stub",
+        )
+    ]
+    ctx = _ctx(lad, [])
+    ctx.extra = {"product_discovery_docs": docs}
+    q = Query(text="sony wh-1000xm5", intent="shopping", k=5, domains=["127.0.0.1"])
+    items = await SidecarListings().find_items(q, ctx)
+    assert sc.research_calls == [], "fallback must not repeat the SERP and crawl"
+    assert lad.calls and all(kw.get("force_tier") == 2 for _url, kw in lad.calls)
+    assert len(items) == 1 and items[0].price.amount == 248.0
+    assert items[0].meta["backend"] == "engine"
 
 
 # ── wire test against the real se-serve ──────────────────────────────────────
@@ -380,7 +404,7 @@ class _FailingLadder:
         self.exc = exc
         self.calls = 0
 
-    async def fetch(self, url: str):
+    async def fetch(self, url: str, **_kwargs):
         self.calls += 1
         raise self.exc
 
@@ -392,12 +416,12 @@ class _SplitLadder(_FakeLadder):
         super().__init__(sidecar, html)
         self.refuse_hosts = refuse_hosts
 
-    async def fetch(self, url: str):
+    async def fetch(self, url: str, **kwargs):
         from searchio.errors import TransientError
 
         if any(h in url for h in self.refuse_hosts):
             raise TransientError(f"refused {url}")
-        return await super().fetch(url)
+        return await super().fetch(url, **kwargs)
 
 
 def _doc(url: str, title: str = "Sony WH-1000XM5"):

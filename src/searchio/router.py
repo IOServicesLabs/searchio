@@ -100,12 +100,13 @@ AFFINITY: dict[str, dict[str, float]] = {
                  "duckduckgo": 0.8, "bing": 0.6},
     "code": {"github": 2.0, "stackexchange": 1.8, "hackernews": 1.2, "duckduckgo": 1.0},
     "reference": {"wikipedia": 2.2, "duckduckgo": 1.0, "bing": 0.8},
-    "shopping": {"marketplace": 2.0, "sidecar_listings": 1.4, "duckduckgo": 1.0, "bing": 0.7},
+    "shopping": {"marketplace": 2.0, "sidecar_listings": 1.4, "yahoo": 1.1, "duckduckgo": 1.0, "bing": 0.7},
     "forum": {"hackernews": 1.8, "stackexchange": 1.6, "duckduckgo": 1.0},
-    "news": {"duckduckgo": 1.2, "bing": 1.0, "hackernews": 1.0},
+    "news": {"duckduckgo": 1.2, "yahoo": 1.1, "bing": 1.0, "hackernews": 1.0},
     "video": {"youtube": 2.2, "duckduckgo": 1.0, "bing": 0.8},
     "local": {"sidecar_listings": 1.6, "duckduckgo": 1.0},
-    "web": {"duckduckgo": 1.4, "bing": 1.0, "wikipedia": 0.9},
+    "web": {"brave": 1.6, "serper": 1.6, "tavily": 1.5, "serpapi": 1.5,
+            "duckduckgo": 1.4, "yahoo": 1.25, "bing": 1.0, "wikipedia": 0.9},
 }
 
 #: Extra trust for providers that can actually honor a freshness bound, when
@@ -245,7 +246,7 @@ class Router:
     # ── selection ────────────────────────────────────────────────────────────
 
     #: General web providers, kept out of the specialist-only trap below.
-    GENERALISTS = ("duckduckgo", "bing", "marginalia")
+    GENERALISTS = ("brave", "serper", "tavily", "serpapi", "duckduckgo", "yahoo", "bing", "marginalia")
 
     def _ranked(self, q: Query, allow_expensive: bool) -> list[Provider]:
         """Every available provider for ``q``, best first."""
@@ -254,6 +255,30 @@ class Router:
             candidates = [p for p in candidates if not p.health.probing]
         if not allow_expensive:
             candidates = [p for p in candidates if p.cost_per_1k <= 0]
+        if q.domains:
+            # Skip single-host specialists (Wikipedia, arXiv, GitHub, YouTube,
+            # StackExchange) whose fixed output host(s) cannot overlap q.domains;
+            # otherwise they spend an HTTP call only for _host_allowed to drop 100%.
+            candidates = [
+                p
+                for p in candidates
+                if not getattr(p, "fixed_domains", ())
+                or any(
+                    _host_allowed(f"https://{fd}/", q.domains)
+                    or _host_allowed(f"https://{d}/", list(p.fixed_domains))
+                    for fd in p.fixed_domains
+                    for d in q.domains
+                )
+            ]
+        if q.exclude_domains:
+            candidates = [
+                p for p in candidates
+                if not getattr(p, "fixed_domains", ())
+                or not all(
+                    _host_allowed(f"https://{fd}/", q.exclude_domains)
+                    for fd in p.fixed_domains
+                )
+            ]
         if (self.s.commerce_skip_reference and q.intent == "web"
                 and _COMMERCE.search(q.text)):
             # An encyclopedia does not list things for sale: on a buying

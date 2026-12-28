@@ -19,6 +19,7 @@ session, so a site sees one consistent visitor.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import re
 from dataclasses import dataclass
@@ -149,6 +150,11 @@ SAFARI_CURRENT = Persona(
 #: is called without settings in hand): [persona_refresh, persona_host_os].
 _REFRESH = [False]
 _HOST_OS = [False]
+#: Task-local persona override (e.g. Yahoo regional SERP hosts need safari17_0
+#: on Tier 1 without mutating Ladder.fetch's signature or other hosts' personas).
+_FORCED_PERSONA: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "searchio_forced_persona", default=""
+)
 
 
 def _host_platform() -> str:
@@ -188,6 +194,9 @@ def for_domain(domain: str, *, session: str = "") -> Persona:
     to share one, so a request pattern never looks like one browser
     simultaneously being four browsers.
     """
+    forced = _FORCED_PERSONA.get()
+    if forced:
+        return by_name(forced)
     seed = f"{session}|{domain}".encode()
     idx = int.from_bytes(hashlib.blake2b(seed, digest_size=2).digest(), "big")
     pool = active_personas()

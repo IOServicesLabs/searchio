@@ -322,6 +322,7 @@ class YouTube(Provider):
     name = "youtube"
     caps = frozenset({Capability.VIDEO})
     primary_domain = DOMAIN
+    fixed_domains = ("youtube.com", "youtu.be")
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         import asyncio

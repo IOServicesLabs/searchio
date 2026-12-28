@@ -11,7 +11,6 @@ import pytest
 from searchio.providers.marketplace import is_product_url
 
 DETAIL_PAGES = [
-    "https://www.amazon.com/clp/B09XS7JWHH",
     "https://www.amazon.com/Sony-Headphones/dp/B09XS7JWHH/ref=sr_1_1",
     "https://www.walmart.com/ip/Sony-WH-1000XM5/1234567",
     "https://www.target.com/p/sony-wh-1000xm5/-/A-85978234",
@@ -22,6 +21,8 @@ DETAIL_PAGES = [
 ]
 
 CATEGORY_PAGES = [
+    # Amazon clp landing/carousel pages are not one offer's detail page.
+    "https://www.amazon.com/clp/B09XS7JWHH",
     "https://www.logitech.com/en-us/products",
     # Best Buy serves products and departments under the same /site/ prefix;
     # only the product carries a SKU.

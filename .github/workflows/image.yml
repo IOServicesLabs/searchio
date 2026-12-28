@@ -52,19 +52,20 @@ jobs:
         env:
           IMAGE: ${{ env.IMAGE }}
 
-      - name: Resolve engine clone token
+      - name: Resolve clone tokens
         id: engine
         env:
           TOKEN: ${{ secrets.ENGINE_CLONE_TOKEN }}
-        # build-push-action rejects an empty entry in `secrets:`, so the secret
-        # line is built here and left blank when the token is unset (the
-        # public-repo case -- the Dockerfile then clones anonymously).
+          SWARM_TOKEN: ${{ secrets.SWARM_CLONE_TOKEN }}
+        # build-push-action rejects an empty entry in `secrets:`, so only
+        # populated tokens are emitted (newline-separated for multiple secrets).
         run: |
-          if [ -n "$TOKEN" ]; then
-            echo "secrets=engine_token=$TOKEN" >> "$GITHUB_OUTPUT"
-          else
-            echo "secrets=" >> "$GITHUB_OUTPUT"
-          fi
+          {
+            echo "secrets<<EOF"
+            [ -n "$TOKEN" ] && echo "engine_token=$TOKEN"
+            [ -n "$SWARM_TOKEN" ] && echo "swarm_token=$SWARM_TOKEN"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:
@@ -78,6 +79,8 @@ jobs:
           # Once engine releases exist, pin ENGINE_REF to a release tag.
           build-args: |
             ENGINE_REF=main
+            SWARM_REF=main
+            REQUIRE_BROWSER_SIDECAR=1
           secrets: ${{ steps.engine.outputs.secrets }}
           cache-from: type=gha,scope=image
           cache-to: type=gha,mode=max,scope=image

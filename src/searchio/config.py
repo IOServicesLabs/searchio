@@ -48,7 +48,7 @@ class Settings(BaseSettings):
                   "max_body_bytes", "fanout", "results_per_provider", "max_workers",
                   "worker_concurrency", "max_tool_calls_per_worker", "swarm_token_budget"):
             at_least(n, 1)
-        for n in ("per_domain_rps", "fetch_timeout_s", "provider_timeout_s",
+        for n in ("per_domain_rps", "fetch_timeout_s", "provider_timeout_s", "items_timeout_s",
                   "sidecar_boot_timeout_s", "handoff_timeout_s", "swarm_wall_clock_s",
                   # The tier timeouts are timeouts too (bug 180): tier2 feeds
                   # int(tier2_timeout_s * 1000 / 3), so a zero or negative one
@@ -423,6 +423,10 @@ class Settings(BaseSettings):
     fanout: int = 4  # providers queried in parallel per search
     results_per_provider: int = 10
     provider_timeout_s: float = 12.0
+    # Total discovery + detail reads + optional browser fallback for find_items.
+    # A slow candidate consumes the shared budget instead of extending every
+    # later phase; detail tasks that finish before the deadline still serve.
+    items_timeout_s: float = 30.0
 
     # ── Fan-out speed (each knob is A/B-tested by bench/ab.py) ──────────────
     # Defaults follow the A/B verdicts in bench/IMPROVEMENTS.md: a knob is on
@@ -444,13 +448,20 @@ class Settings(BaseSettings):
     # instead of gating the request (warn never refuses anyway).
     robots_nonblocking: bool = True
     # Tier 1 reuses a curl_cffi Session per worker thread and impersonation
-    # target (keep-alive + TLS session reuse) instead of one-shot requests.
-    tier1_pool: bool = True
+    # target (keep-alive + TLS session reuse). Off by default: under concurrent
+    # cancellation/close pressure, reused sync handles also crash natively in
+    # _pooled_get -> Session.get / curl.perform (Windows access violation and
+    # Linux SIGSEGV, 3/4 CH stress runs). Default tier 1 makes one-shot
+    # cffi requests.get calls so no curl handle outlives the call.
+    tier1_pool: bool = False
     # Tier 1 uses shared curl_cffi.requests.AsyncSession pools (1 per
-    # impersonation target, ~6 pools instead of ~240 thread-local pools),
-    # giving true HTTP/2 multiplexing, instant task cancellation, and bounded
-    # CURLOPT_RESOLVE eviction with identical JA4/Akamai fingerprints.
-    tier1_async: bool = True
+    # impersonation target, ~6 pools instead of ~240 thread-local pools).
+    # Off by default: cancelling tier-1 tasks (find_items deadlines, router
+    # fan-out, hedges) races AsyncSession astream_task teardown against libcurl
+    # socket callbacks, causing native crashes in curl_cffi 0.16.x/0.17.x
+    # (Windows access violation, Linux SIGSEGV in socket_callback/process_data).
+    # Opt back in only where cancellation is drained before session close.
+    tier1_async: bool = False
     # Checked DNS answers reused per Ladder instance for this long; 0 = resolve every dial.
     dns_cache_ttl_s: float = 60.0
     # Enterprise SSRF/egress control: True keeps loopback/RFC1918 allowed for

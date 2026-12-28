@@ -87,7 +87,7 @@ def local_port():
 
 def test_phase3_settings_defaults():
     s = Settings()
-    assert s.tier1_async is True
+    assert s.tier1_async is False  # native async cancellation crash; explicit opt-in only
     assert s.pdf_process_isolation is True
     assert s.read_offloop_bytes == 32768
     assert s.parse_offloop is True

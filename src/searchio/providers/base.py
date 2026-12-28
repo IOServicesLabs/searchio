@@ -131,6 +131,11 @@ class Provider(abc.ABC):
     #: Providers that hit one host hard should declare it so the ladder's
     #: per-domain limiter can pace them together.
     primary_domain: str = ""
+    #: Fixed output host(s) for single-site specialists (Wikipedia, arXiv, GitHub,
+    #: StackExchange, YouTube). When a query passes ``domains=[...]`` that cannot
+    #: overlap these hosts, the router skips the specialist instead of fetching
+    #: docs that ``_host_allowed`` will 100% discard.
+    fixed_domains: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         self.health = Health()

@@ -1090,7 +1090,9 @@ class SidecarClient:
 
     async def fetch(self, url: str, *, tab_id: str = "default", timeout: float | None = None,
                     timeout_ms: int | None = None, wait_until: str = "",
-                    extra: dict | None = None) -> dict:
+                    extra: dict | None = None, auto_clear: bool = False,
+                    auto_clear_budget_ms: int = 10000,
+                    no_relaunch: bool = False) -> dict:
         """HTTP-first page fetch that escalates to the browser only if needed.
 
         ``timeout`` bounds the RPC call itself; ``timeout_ms`` is forwarded to
@@ -1105,6 +1107,11 @@ class SidecarClient:
             params["timeout_ms"] = timeout_ms
         if wait_until:
             params["wait_until"] = wait_until
+        if auto_clear:
+            params["auto_clear_challenge"] = True
+            params["auto_clear_budget_ms"] = max(1, min(120000, int(auto_clear_budget_ms)))
+        if no_relaunch:
+            params["no_relaunch"] = True
         if extra:
             params.update(extra)  # engine-only verb options (render, binary, ...)
         return await self.call(VERB_FETCH, params, timeout=timeout)

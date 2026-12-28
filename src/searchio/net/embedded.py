@@ -51,22 +51,42 @@ _MAX_OUT = 200_000
 _MIN_GENERIC_JSON = 2000
 
 
-def _sources(html: str) -> Iterator[tuple[str, Any]]:
+def _sources(html: str, *, min_json_bytes: int = _MIN_GENERIC_JSON,
+             max_sources: int = 0) -> Iterator[tuple[str, Any]]:
+    """Embedded JSON roots from known ``<script id>`` islands, ``application/json``
+    blocks and ``window.__X__ = ...`` assignments.
+
+    ``max_sources`` (0 = unlimited) bounds how many sources are yielded and
+    ``min_json_bytes`` overrides the minimum size for generic ``application/json``
+    blocks (detail-page islands are often smaller than prose states).
+    """
     seen: set[int] = set()
+    yielded = 0
     for m in _ID_SCRIPT.finditer(html):
+        if m.start(2) in seen:
+            continue
         seen.add(m.start(2))
         try:
-            yield m.group(1), json.loads(html_mod.unescape(m.group(2)) if "&quot;" in m.group(2)
-                                         else m.group(2))
+            obj = json.loads(html_mod.unescape(m.group(2)) if "&quot;" in m.group(2)
+                             else m.group(2))
         except (ValueError, RecursionError):
             continue
+        yield m.group(1), obj
+        yielded += 1
+        if max_sources and yielded >= max_sources:
+            return
     for m in _JSON_SCRIPT.finditer(html):
-        if m.start(1) in seen or len(m.group(1)) < _MIN_GENERIC_JSON:
+        if m.start(1) in seen or len(m.group(1)) < min_json_bytes:
             continue
+        seen.add(m.start(1))
         try:
-            yield "json", json.loads(m.group(1))
+            obj = json.loads(m.group(1))
         except (ValueError, RecursionError):
             continue
+        yield "json", obj
+        yielded += 1
+        if max_sources and yielded >= max_sources:
+            return
     dec = json.JSONDecoder()
     for m in _ASSIGN.finditer(html):
         try:
@@ -74,6 +94,9 @@ def _sources(html: str) -> Iterator[tuple[str, Any]]:
         except (ValueError, RecursionError):
             continue  # a JS object literal, not JSON: nothing to read safely
         yield m.group(1), obj
+        yielded += 1
+        if max_sources and yielded >= max_sources:
+            return
 
 
 def _prose(s: str) -> str:
