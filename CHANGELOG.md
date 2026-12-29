@@ -2,6 +2,11 @@
 
 All notable changes to `searchio` are documented in this file.
 
+## [0.6.1] - 2026-12-29
+- **Bugfix (`Cache` thread safety)**: Move `zstandard.ZstdCompressor` / `ZstdDecompressor` contexts to `threading.local()` and guard `Cache._hot` / `Cache._pending` with a lock so concurrent write-behind `put()` calls and reads across worker threads cannot race inside `zstandard`'s native C backend.
+
+---
+
 ## [0.6.0] - 2026-12-29
 
 Major performance, keyless search diversity, and agentic workflow release (verified with 2,640 passing tests, 0 failures, and live end-to-end web, academic, news, and international shopping verification).

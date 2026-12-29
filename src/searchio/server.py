@@ -61,7 +61,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="searchio",
-    version="0.6.0",
+    version="0.6.1",
     description="LLM-assisted search over a blocking-resistant acquisition ladder.",
     lifespan=lifespan,
 )

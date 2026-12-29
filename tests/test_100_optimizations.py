@@ -253,3 +253,35 @@ def test_models_budget_transcripts_fastcli_and_batch_http(tmp_path, monkeypatch)
     assert "server-timing" in r1.headers
     r2 = client.post("/read_many", json={"urls": ["https://a.test", "https://b.test"]})
     assert r2.status_code == 200 and r2.json()["count"] == 2
+
+
+def test_cache_concurrent_zstd_threads(tmp_path):
+    """Regression: ZstdCompressor/ZstdDecompressor are not thread-safe; concurrent
+    write-behind puts and cold reads across worker threads must never race."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from searchio.net.cache import Cache
+
+    c = Cache(tmp_path / "zstd_threads.db", ttl_s=3600, compress=True, max_mb=10)
+    assert c.compress is True
+
+    def worker(tid: int) -> int:
+        ok = 0
+        for i in range(40):
+            url = f"https://zstd.example/{tid}/{i}"
+            payload = {"status": 200, "url": url, "body": f"thread-{tid}-item-{i} " + ("x" * 4096)}
+            c.stage_pending(url, payload, verified_clean=True)
+            c.put(url, payload, verified_clean=True)
+            # Clear hot cache periodically to force zstd decompress across threads
+            with c._mem_lock:
+                c._hot.clear()
+            got = c.get(url)
+            assert got is not None and got["url"] == url
+            ok += 1
+        return ok
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        counts = list(pool.map(worker, range(12)))
+    assert sum(counts) == 12 * 40
+    assert c.errors == 0
+    c.close()
