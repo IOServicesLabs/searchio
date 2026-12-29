@@ -20,6 +20,7 @@ session, so a site sees one consistent visitor.
 from __future__ import annotations
 
 import contextvars
+from functools import lru_cache
 import hashlib
 import re
 from dataclasses import dataclass
@@ -130,6 +131,7 @@ PERSONAS: tuple[Persona, ...] = (
 )
 
 DEFAULT = PERSONAS[0]
+_BY_NAME: dict[str, Persona] = {p.name: p for p in PERSONAS}
 
 #: persona_refresh: the Safari row on a current TLS target. safari17_0 is a
 #: 2023 handshake under a 2023 UA -- consistent, but three majors stale, and
@@ -157,12 +159,14 @@ _FORCED_PERSONA: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
+@lru_cache(maxsize=4)
 def _host_platform() -> str:
     import sys
 
     return {"win32": "Windows", "darwin": "macOS"}.get(sys.platform, "")
 
 
+@lru_cache(maxsize=1)
 def _safari_target_ok() -> bool:
     try:
         from curl_cffi.requests.impersonate import BrowserType
@@ -186,6 +190,14 @@ def active_personas() -> tuple[Persona, ...]:
     return pool
 
 
+@lru_cache(maxsize=2048)
+def _for_domain_cached(domain: str, session: str, refresh: bool, host_os: bool) -> Persona:
+    seed = f"{session}|{domain}".encode()
+    idx = int.from_bytes(hashlib.blake2b(seed, digest_size=2).digest(), "big")
+    pool = active_personas()
+    return pool[idx % len(pool)]
+
+
 def for_domain(domain: str, *, session: str = "") -> Persona:
     """Pick a stable persona for ``domain``.
 
@@ -197,29 +209,25 @@ def for_domain(domain: str, *, session: str = "") -> Persona:
     forced = _FORCED_PERSONA.get()
     if forced:
         return by_name(forced)
-    seed = f"{session}|{domain}".encode()
-    idx = int.from_bytes(hashlib.blake2b(seed, digest_size=2).digest(), "big")
-    pool = active_personas()
-    return pool[idx % len(pool)]
+    return _for_domain_cached(domain, session, bool(_REFRESH[0]), bool(_HOST_OS[0]))
 
 
 def by_name(name: str) -> Persona:
-    for p in PERSONAS:
-        if p.name == name:
-            return p
+    p = _BY_NAME.get(name)
+    if p is not None:
+        return p
     raise KeyError(name)
 
 
 _CHROME_MAJOR = re.compile(r"\bChrome/(\d+)")
+_CHROME_TARGET_RE = re.compile(r"chrome(\d+)")
 
 
-def hints_for_ua(ua: str) -> dict[str, str]:
-    """Client Hints that agree with ``ua``: the brand list at the UA's
-    Chrome major, the platform from its OS token. ``{}`` for a browser that
-    sends none (Safari, Firefox) -- the caller strips instead."""
-    m = _CHROME_MAJOR.search(ua or "")
+@lru_cache(maxsize=256)
+def _hints_for_ua_cached(ua: str) -> tuple[tuple[str, str], ...]:
+    m = _CHROME_MAJOR.search(ua)
     if not m or "Firefox/" in ua:
-        return {}
+        return ()
     major = m.group(1)
     brand = "Microsoft Edge" if "Edg/" in ua else "Google Chrome"
     if "Android" in ua:
@@ -232,27 +240,36 @@ def hints_for_ua(ua: str) -> dict[str, str]:
         platform, mobile = "Chrome OS", "?0"
     else:
         platform, mobile = "Linux", "?0"
-    return {
-        "sec-ch-ua": f'"{brand}";v="{major}", "Chromium";v="{major}", "Not_A Brand";v="24"',
-        "sec-ch-ua-mobile": mobile,
-        "sec-ch-ua-platform": f'"{platform}"',
-    }
+    return (
+        ("sec-ch-ua", f'"{brand}";v="{major}", "Chromium";v="{major}", "Not_A Brand";v="24"'),
+        ("sec-ch-ua-mobile", mobile),
+        ("sec-ch-ua-platform", f'"{platform}"'),
+    )
 
 
-def _chrome_targets() -> list[int]:
+def hints_for_ua(ua: str) -> dict[str, str]:
+    """Client Hints that agree with ``ua``: the brand list at the UA's
+    Chrome major, the platform from its OS token. ``{}`` for a browser that
+    sends none (Safari, Firefox) -- the caller strips instead."""
+    return dict(_hints_for_ua_cached(ua or ""))
+
+
+@lru_cache(maxsize=1)
+def _chrome_targets() -> tuple[int, ...]:
     """Chrome majors this curl_cffi can impersonate, ascending."""
     try:
         from curl_cffi.requests.impersonate import BrowserType
     except Exception:  # noqa: BLE001 -- optional dependency
-        return []
+        return ()
     out = []
     for b in BrowserType:
-        m = re.fullmatch(r"chrome(\d+)", b.value)
+        m = _CHROME_TARGET_RE.fullmatch(b.value)
         if m:
             out.append(int(m.group(1)))
-    return sorted(set(out))
+    return tuple(sorted(set(out)))
 
 
+@lru_cache(maxsize=256)
 def impersonate_for_ua(ua: str, default: str) -> str:
     """The TLS/H2 fingerprint that agrees with ``ua``.
 

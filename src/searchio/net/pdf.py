@@ -62,12 +62,22 @@ _FAST = [False]
 _PDFIUM_LOCK = threading.Lock()
 
 
+_PDFIUM_MOD: object | None = None
+
+
 def _extract_pdfium(data: bytes, max_pages: int, char_budget: int) -> tuple[str, int, int] | None:
     """The same contract as :func:`extract_text` through PDFium, or None when
     pypdfium2 is not installed (the caller then uses pypdf)."""
-    try:
-        import pypdfium2 as pdfium
-    except ImportError:
+    global _PDFIUM_MOD
+    pdfium = _PDFIUM_MOD
+    if pdfium is None:
+        try:
+            import pypdfium2 as pdfium  # type: ignore[no-redef]
+            _PDFIUM_MOD = pdfium
+        except ImportError:
+            _PDFIUM_MOD = False
+            return None
+    elif pdfium is False:
         return None
     with _PDFIUM_LOCK:
         try:
@@ -213,6 +223,8 @@ def extract_text_isolated(
     Crashes (BrokenProcessPool) and timeouts are converted into PdfUnreadable
     and the broken pool is transparently replaced for subsequent calls.
     """
+    if not looks_like_pdf(data):
+        raise PdfUnreadable("not a PDF header")
     use_fast = _FAST[0] if fast is None else bool(fast)
     pool = _get_pdf_pool()
     fut = pool.submit(_extract_in_worker, data, max_pages, char_budget, use_fast)
@@ -235,6 +247,8 @@ async def extract_text_isolated_async(
     timeout_s: float = 30.0,
 ) -> tuple[str, int, int]:
     """Async wrapper around the isolated PDF process pool (zero worker-thread hold)."""
+    if not looks_like_pdf(data):
+        raise PdfUnreadable("not a PDF header")
     use_fast = _FAST[0] if fast is None else bool(fast)
     pool = _get_pdf_pool()
     fut = pool.submit(_extract_in_worker, data, max_pages, char_budget, use_fast)

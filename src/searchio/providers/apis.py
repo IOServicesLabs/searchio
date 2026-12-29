@@ -25,6 +25,7 @@ import time
 import urllib.parse
 from typing import Any
 
+from .. import _fastjson as _fjson
 from ..errors import ProviderError, RateLimited
 from ..models import Capability, Doc, Query
 from .base import Provider, ProviderContext
@@ -34,8 +35,8 @@ async def _json(ctx: ProviderContext, url: str, *, max_tier: int = 1) -> Any:
     """Fetch and parse JSON through the ladder, so pacing and caching apply."""
     res = await ctx.ladder.fetch(url, max_tier=max_tier)
     try:
-        return json.loads(res.body)
-    except json.JSONDecodeError as exc:
+        return _fjson.loads(res.body)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise ProviderError("json", f"{url}: {exc}") from exc
 
 
@@ -133,18 +134,22 @@ _HN_FIELDS = ("&attributesToRetrieve=title,url,story_title,story_text,comment_te
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
 
 
 def _plain(text: str) -> str:
-    """Tags out, entities decoded, whitespace folded (bug 121): arXiv titles
-    kept their XML entities, Wikipedia snippets their HTML entities and
-    Crossref abstracts their JATS tags -- "A &amp; B" and "<jats:p>" reached
-    the agent verbatim."""
-    return re.sub(r"\s+", " ", html.unescape(_TAG_RE.sub(" ", text or ""))).strip()
+    """Tags out, entities decoded, whitespace folded."""
+    if not text:
+        return ""
+    if "<" in text:
+        text = _TAG_RE.sub(" ", text)
+    if "&" in text:
+        text = html.unescape(text)
+    return _WS_RE.sub(" ", text).strip()
 
 
 class Wikipedia(Provider):
-    """Wikipedia full-text search.
+    """Wikipedia full-text search (locale-aware, with en.wikipedia.org fallback).
 
     Cheap, instant, and unusually good at the thing search engines are worst
     at: giving a model a correct, neutral definition of an entity before it
@@ -153,11 +158,17 @@ class Wikipedia(Provider):
 
     name = "wikipedia"
     caps = frozenset({Capability.REFERENCE, Capability.WEB})
+    primary_domain = "en.wikipedia.org"
     fixed_domains = ("wikipedia.org",)
 
-    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+    @staticmethod
+    def _lang(q: Query) -> str:
+        raw = (getattr(q, "locale", "") or "en").split("-", 1)[0].strip().lower()
+        return raw if (2 <= len(raw) <= 3 and raw.isalpha()) else "en"
+
+    async def _query_lang(self, lang: str, q: Query, ctx: ProviderContext) -> list[Doc]:
         url = (
-            "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json"
+            f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json"
             f"&srsearch={_q(q.text)}&srlimit={min(q.k, 20)}&srprop=snippet|timestamp"
         )
         data = await _json(ctx, url)
@@ -169,7 +180,7 @@ class Wikipedia(Provider):
             snippet = _plain(h.get("snippet", ""))
             out.append(
                 Doc(
-                    url="https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+                    url=f"https://{lang}.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
                     title=title,
                     snippet=snippet,
                     published=h.get("timestamp"),
@@ -178,6 +189,13 @@ class Wikipedia(Provider):
                 )
             )
         return out
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        lang = self._lang(q)
+        docs = await self._query_lang(lang, q, ctx)
+        if not docs and lang != "en":
+            docs = await self._query_lang("en", q, ctx)
+        return docs
 
 
 class HackerNews(Provider):
@@ -191,6 +209,7 @@ class HackerNews(Provider):
 
     name = "hackernews"
     caps = frozenset({Capability.FORUM, Capability.CODE, Capability.NEWS})
+    primary_domain = "hn.algolia.com"
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         tags = "story"
@@ -232,6 +251,7 @@ class ArxivProvider(Provider):
 
     name = "arxiv"
     caps = frozenset({Capability.ACADEMIC})
+    primary_domain = "export.arxiv.org"
     fixed_domains = ("arxiv.org",)
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
@@ -288,6 +308,7 @@ class OpenAlex(Provider):
 
     name = "openalex"
     caps = frozenset({Capability.ACADEMIC})
+    primary_domain = "api.openalex.org"
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         url = (
@@ -307,10 +328,18 @@ class OpenAlex(Provider):
             inv = w.get("abstract_inverted_index") or {}
             abstract = ""
             if inv:
-                positions: list[tuple[int, str]] = []
+                # Direct O(N) slot assignment for the first 80 word positions
+                # (more than enough for the 400-char snippet), avoiding O(W log W) sort.
+                slots: list[str] = [""] * 80
+                hi = -1
                 for word, idxs in inv.items():
-                    positions.extend((idx, word) for idx in idxs)
-                abstract = " ".join(w2 for _, w2 in sorted(positions))[:400]
+                    for idx in idxs:
+                        if 0 <= idx < 80:
+                            slots[idx] = word
+                            if idx > hi:
+                                hi = idx
+                if hi >= 0:
+                    abstract = " ".join(s for s in slots[: hi + 1] if s)[:400]
             out.append(
                 Doc(
                     url=landing,
@@ -339,6 +368,7 @@ class Crossref(Provider):
 
     name = "crossref"
     caps = frozenset({Capability.ACADEMIC})
+    primary_domain = "api.crossref.org"
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
         url = f"https://api.crossref.org/works?query={_q(q.text)}&rows={min(q.k, 20)}"
@@ -393,6 +423,7 @@ class GitHubRepos(Provider):
 
     name = "github"
     caps = frozenset({Capability.CODE})
+    primary_domain = "api.github.com"
     fixed_domains = ("github.com",)
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
@@ -427,6 +458,7 @@ class StackExchange(Provider):
 
     name = "stackexchange"
     caps = frozenset({Capability.CODE, Capability.FORUM})
+    primary_domain = "api.stackexchange.com"
     fixed_domains = (
         "stackoverflow.com",
         "stackexchange.com",
@@ -531,6 +563,30 @@ def _api_query(q: Query) -> str:
     return text
 
 
+_SHARED_API_CLIENT: Any = None
+_SHARED_API_LOOP: Any = None
+
+
+def _get_shared_api_client():
+    """Reuse a persistent HTTP/2 AsyncClient across official SERP API calls so
+    every search doesn't pay a fresh TCP+TLS handshake."""
+    global _SHARED_API_CLIENT, _SHARED_API_LOOP
+    import asyncio
+    import httpx
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _SHARED_API_CLIENT is None or _SHARED_API_CLIENT.is_closed or _SHARED_API_LOOP is not loop:
+        _SHARED_API_CLIENT = httpx.AsyncClient(
+            http2=True,
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=30.0),
+        )
+        _SHARED_API_LOOP = loop
+    return _SHARED_API_CLIENT
+
+
 async def _http_json(
     method: str,
     url: str,
@@ -541,14 +597,12 @@ async def _http_json(
     timeout_s: float = 12.0,
     provider_name: str = "api",
 ) -> Any:
-    """Direct JSON call for key-authenticated official SERP APIs."""
-    import httpx
-
+    """Direct JSON call for key-authenticated official SERP APIs (connection-pooled)."""
+    client = _get_shared_api_client()
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
-            resp = await client.request(
-                method, url, headers=headers, params=params, json=json_body
-            )
+        resp = await client.request(
+            method, url, headers=headers, params=params, json=json_body, timeout=timeout_s
+        )
     except Exception as exc:
         raise ProviderError(provider_name, f"{type(exc).__name__}: {str(exc)[:120]}") from exc
     if resp.status_code == 429:
@@ -557,9 +611,163 @@ async def _http_json(
     if resp.status_code >= 400:
         raise ProviderError(provider_name, f"HTTP {resp.status_code}: {resp.text[:150]}")
     try:
-        return resp.json()
+        return _fjson.loads(resp.content) if hasattr(resp, "content") and isinstance(resp.content, (bytes, bytearray)) else resp.json()
     except Exception as exc:
         raise ProviderError(provider_name, f"invalid JSON: {exc}") from exc
+
+
+class PubMed(Provider):
+    """PubMed biomedical literature via official keyless NCBI E-utilities JSON API."""
+
+    name = "pubmed"
+    caps = frozenset({Capability.ACADEMIC})
+    primary_domain = "eutils.ncbi.nlm.nih.gov"
+    fixed_domains = ("pubmed.ncbi.nlm.nih.gov",)
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        retmax = min(max(q.k, 1), 20)
+        esearch = (
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+            f"?db=pubmed&retmode=json&sort=relevance&retmax={retmax}&term={_q(q.text)}"
+        )
+        data = await _json(ctx, esearch)
+        idlist = ((data.get("esearchresult") or {}).get("idlist") or []) if isinstance(data, dict) else []
+        if not idlist:
+            return []
+        ids = ",".join(str(x) for x in idlist[:retmax] if str(x).isdigit())
+        if not ids:
+            return []
+        esum = (
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+            f"?db=pubmed&retmode=json&id={ids}"
+        )
+        sdata = await _json(ctx, esum)
+        result = (sdata.get("result") or {}) if isinstance(sdata, dict) else {}
+        out: list[Doc] = []
+        for i, pmid in enumerate(idlist[:retmax]):
+            rec = result.get(str(pmid))
+            if not isinstance(rec, dict):
+                continue
+            title = _plain(str(rec.get("title") or "")).rstrip(".")
+            if not title:
+                continue
+            journal = str(rec.get("fulljournalname") or rec.get("source") or "")
+            pubdate = str(rec.get("pubdate") or "")
+            authors = [str(a.get("name") or "") for a in (rec.get("authors") or [])[:4] if isinstance(a, dict)]
+            snippet = " — ".join(p for p in (journal, ", ".join(a for a in authors if a), pubdate) if p)
+            m_yr = re.search(r"\b(19|20)\d{2}\b", pubdate)
+            pub_iso = f"{m_yr.group(0)}-12-31" if m_yr else None
+            out.append(
+                Doc(
+                    url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                    title=title,
+                    snippet=snippet[:300],
+                    published=pub_iso,
+                    source=self.name,
+                    rank=i,
+                    meta={"pmid": str(pmid), "journal": journal},
+                )
+            )
+        return out
+
+
+class GoogleNewsRSS(Provider):
+    """Google News RSS search: free, keyless, Google-indexed news with real dates."""
+
+    name = "google_news"
+    caps = frozenset({Capability.NEWS})
+    primary_domain = "news.google.com"
+
+    _FRESH_WHEN = {"day": "1d", "week": "7d", "month": "30d", "year": "365d"}
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        from .engines import parse_bing_rss
+
+        text = _api_query(q)
+        when = self._FRESH_WHEN.get(q.freshness, "")
+        if when:
+            text = f"{text} when:{when}"
+        lang = (q.locale or "en-US").split("-", 1)[0].lower() or "en"
+        gl = (q.region or "us").upper()
+        url = (
+            f"https://news.google.com/rss/search?q={_q(text)}"
+            f"&hl={lang}-{gl}&gl={gl}&ceid={gl}:{lang}"
+        )
+        res = await ctx.ladder.fetch(url, max_tier=1)
+        rows = parse_bing_rss(res.body or "", q.k)
+        return [
+            Doc(url=u, title=t, snippet=s, source=self.name, rank=i, published=pub or None)
+            for i, (u, t, s, pub) in enumerate(rows)
+        ]
+
+
+class SearXNG(Provider):
+    """Self-hosted or federated SearXNG JSON metasearch (activated by ``SEARCHIO_SEARXNG_URLS``)."""
+
+    name = "searxng"
+    caps = frozenset({
+        Capability.WEB, Capability.NEWS, Capability.SHOPPING,
+        Capability.ACADEMIC, Capability.CODE, Capability.VIDEO, Capability.FORUM,
+    })
+
+    _CAT = {
+        "web": "general", "news": "news", "shopping": "general",
+        "academic": "science", "code": "it", "video": "videos", "forum": "social media",
+    }
+    _TIME = {"day": "day", "week": "week", "month": "month", "year": "year"}
+
+    def configured(self, settings) -> bool:
+        return bool(str(getattr(settings, "searxng_urls", "") or "").strip())
+
+    def warm_origins(self, settings=None) -> list[str]:
+        raw = str(getattr(settings, "searxng_urls", "") or "")
+        return [u.strip().rstrip("/") for u in raw.split(",") if u.strip().startswith("http")][:3]
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        raw = str(getattr(getattr(ctx, "settings", None), "searxng_urls", "") or "")
+        bases = [u.strip().rstrip("/") for u in raw.split(",") if u.strip().startswith("http")]
+        if not bases:
+            raise ProviderError(self.name, "searxng_urls not configured")
+        params: dict[str, Any] = {
+            "q": _api_query(q),
+            "format": "json",
+            "categories": self._CAT.get(q.intent, "general"),
+        }
+        if q.locale:
+            params["language"] = q.locale
+        if q.freshness in self._TIME:
+            params["time_range"] = self._TIME[q.freshness]
+        last_err = ""
+        for base in bases:
+            try:
+                url = f"{base}/search?{urllib.parse.urlencode(params)}"
+                data = await _json(ctx, url, max_tier=0)
+                results = (data.get("results") or []) if isinstance(data, dict) else []
+                out: list[Doc] = []
+                for i, r in enumerate(results[: q.k]):
+                    u = r.get("url") or ""
+                    if not u.startswith("http"):
+                        continue
+                    pub = str(r.get("publishedDate") or "")[:10] or None
+                    out.append(
+                        Doc(
+                            url=u,
+                            title=_plain(r.get("title") or ""),
+                            snippet=_plain(r.get("content") or "")[:300],
+                            published=pub,
+                            source=self.name,
+                            rank=i,
+                            meta={"engine": r.get("engine") or ""},
+                        )
+                    )
+                if out:
+                    return out
+            except Exception as exc:  # noqa: BLE001
+                last_err = f"{base}: {type(exc).__name__}: {str(exc)[:80]}"
+                continue
+        if last_err:
+            raise ProviderError(self.name, last_err)
+        return []
 
 
 class BraveSearchAPI(Provider):

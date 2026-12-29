@@ -21,6 +21,7 @@ per-site selectors.
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 import re
 import time
 from typing import Any
@@ -37,7 +38,7 @@ from ..extract import (
     price_from_meta,
     snippet_offer_price,
 )
-from ..models import Capability, Doc, Item, Query
+from ..models import Capability, Doc, Item, Price, Query
 from .base import Provider, ProviderContext
 
 #: Marketplaces worth scoping a shopping query to. Ordered roughly by breadth
@@ -70,13 +71,33 @@ _NON_PRODUCT_HINTS = (
     # or /news/2024/12345 made an article a "product page" to fetch.
     "/blog", "/news", "/help", "/support", "/article", "/wiki", "/forum",
     "/community", "/question", "/review", "/compare", "/guide", "/about",
-    "/page/", "/test/", "/produktserie/",
+    "/page/", "/test/", "/produktserie/", "/picks/", "/r/", "/comments/", "/status/",
     "/press", "/career", "/policy", "/terms", "/privacy", "/cart", "/account",
     "/login", "/checkout", "/wishlist", "/track",
     # Non-English search & category paths.
     "/produktsuche", "/suche", "/recherche", "/buscar", "/producttype/", "/f/",
     "/preisvergleich/", "/liste/", "/cat/", "/kategorie/", "/productcategory",
 )
+
+#: Exact or prefix paths that identify social/editorial/reference pages rather
+#: than retail catalog hubs or vehicle listing pages (works across any domain).
+_NON_CATALOG_PATHS = (
+    "/wiki", "/r/", "/comments/", "/status/", "/picks/", "/blog", "/news",
+    "/help", "/support", "/article", "/forum", "/community", "/question",
+    "/review", "/guide", "/about", "/press", "/career", "/policy", "/terms",
+    "/privacy",
+)
+
+
+def _is_editorial_or_social(url: str) -> bool:
+    """True when a URL path is structurally editorial, reference, or social."""
+    try:
+        path = urlsplit(url).path.lower()
+    except ValueError:
+        return True
+    if path in ("/watch", "/shorts") or path.startswith(("/watch/", "/shorts/")):
+        return True
+    return any(h in path for h in _NON_CATALOG_PATHS)
 
 #: Markers that mean "one product" on their own.
 _STRONG_MARKERS = (
@@ -89,13 +110,131 @@ _STRONG_MARKERS = (
     "/artikeldetails/", "/item/",
 )
 
-#: Reference / social hosts that are never retailers when doing unscoped
-#: international product discovery.
-_NON_RETAIL_HOSTS = frozenset((
-    "wikipedia.org", "reddit.com", "youtube.com", "youtu.be", "facebook.com",
-    "instagram.com", "tiktok.com", "x.com", "twitter.com", "linkedin.com",
-    "pinterest.com", "quora.com", "github.com", "stackoverflow.com", "medium.com",
+#: Backwards-compatible alias kept empty; structural path checks in
+#: :func:`_is_editorial_or_social` filter non-retail pages across all domains.
+_NON_RETAIL_HOSTS: frozenset[str] = frozenset()
+
+_LANG_CODES = frozenset((
+    "en", "de", "fr", "it", "es", "pt", "nl", "sv", "nb", "no", "da", "fi",
+    "pl", "cs", "ja", "ko", "zh", "he", "ar", "tr", "ru", "hi", "rm",
 ))
+_PATH_LOCALE_PAIR = re.compile(r"^/([a-z]{2})[-_]([a-z]{2})(?:/|$)", re.I)
+_PATH_LOCALE_ONE = re.compile(r"^/([a-z]{2})(?:/|$)", re.I)
+
+
+def _norm_cc(code: str) -> str:
+    c = (code or "").strip().lower()
+    return "gb" if c == "uk" else c
+
+
+@lru_cache(maxsize=4096)
+def _url_locale_region(url_or_domain: str) -> str:
+    """Infer an ISO-3166 region code structurally from a URL's ccTLD or leading locale path.
+
+    Zero hardcoded domains: works for any ccTLD (``shop.de``, ``argos.co.uk``,
+    ``store.jp``) and any localized generic-TLD storefront path (``/en-gb/``,
+    ``/de-ch/``, ``/ch-de/``, ``/en-ca/``, ``/uk/``). Returns ``""`` when no
+    country is structurally declared.
+    """
+    raw = (url_or_domain or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.netloc or "").lower().split(":", 1)[0].removeprefix("www.")
+    if "." in host:
+        cc = _norm_cc(host.rsplit(".", 1)[-1])
+        if cc in _REGION_CURRENCY:
+            return cc
+    path = (parsed.path or "").lower()
+    m2 = _PATH_LOCALE_PAIR.match(path)
+    if m2:
+        a, b = m2.group(1).lower(), m2.group(2).lower()
+        cc_a, cc_b = _norm_cc(a), _norm_cc(b)
+        if a in _LANG_CODES and cc_b in _REGION_CURRENCY:
+            return cc_b
+        if cc_a in _REGION_CURRENCY:
+            return cc_a
+        if cc_b in _REGION_CURRENCY:
+            return cc_b
+    m1 = _PATH_LOCALE_ONE.match(path)
+    if m1:
+        cc = _norm_cc(m1.group(1))
+        if cc in _REGION_CURRENCY:
+            return cc
+    return ""
+
+
+def _host_default_currency(url_or_domain: str, fallback: str) -> str:
+    """Derive implicit currency structurally from ccTLD or locale path without hardcoding stores."""
+    url_cc = _url_locale_region(url_or_domain)
+    if url_cc and url_cc in _REGION_CURRENCY:
+        return _REGION_CURRENCY[url_cc]
+    raw = (url_or_domain or "").strip()
+    parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.netloc or "").lower().split(":", 1)[0].removeprefix("www.")
+    last = host.rsplit(".", 1)[-1] if "." in host else ""
+    if last in ("com", "us"):
+        return "USD"
+    return fallback
+
+
+def _domain_health_key(
+    domain: str,
+    ctx: ProviderContext,
+    query_words: frozenset[str] = frozenset(),
+) -> tuple[int, int, int, int]:
+    """Rank domains by brand match + observed ProfileStore block health & item yield.
+
+    Health buckets: 0 (open/healthy), 1 (mixed), 2 (consistently blocked).
+    Yield buckets: 0 (proven price-yielding store), 1 (unseen / mixed),
+    2 (200-OK host that repeatedly yielded 0 priced items, e.g. editorial/shell).
+    """
+    host = (domain or "").lower().split(":", 1)[0].removeprefix("www.")
+    health_bucket = 0
+    yield_bucket = 1
+    penalty = 0
+    profiles = getattr(getattr(ctx, "ladder", None), "profiles", None)
+    if profiles is not None and hasattr(profiles, "get") and host:
+        try:
+            prof = profiles.get(host)
+            blocks = int(getattr(prof, "blocks", 0) or 0)
+            successes = int(getattr(prof, "successes", 0) or 0)
+            if blocks > 0 and successes == 0:
+                health_bucket = 2
+                penalty = blocks
+            elif blocks > 0 and successes <= blocks:
+                health_bucket = 1
+                penalty = blocks - successes
+            i_fetches = int(getattr(prof, "item_fetches", 0) or 0)
+            i_found = int(getattr(prof, "items_found", 0) or 0)
+            if i_found > 0:
+                yield_bucket = 0
+            elif i_fetches >= 2 and i_found == 0:
+                yield_bucket = 2
+        except Exception:  # noqa: BLE001
+            pass
+    base = host.split(".", 1)[0] if host else ""
+    brand_rank = 0 if (health_bucket < 2 and base and base in query_words) else 1
+    return (brand_rank, health_bucket, yield_bucket, penalty)
+
+
+def _rank_candidates(
+    cands: list[Doc],
+    ctx: ProviderContext,
+    query_words: frozenset[str],
+) -> list[Doc]:
+    """Order candidate product pages: open, proven-yield, snippet-priced storefronts first, diversified per host."""
+    seen_host: dict[str, int] = {}
+    keyed: list[tuple[tuple[int, int, int, int, int, int], Doc]] = []
+    for idx, d in enumerate(cands):
+        host = (d.domain or urlsplit(d.url).netloc).lower().split(":", 1)[0].removeprefix("www.")
+        occ = seen_host.get(host, 0)
+        seen_host[host] = occ + 1
+        brand_rank, health_bucket, yield_bucket, _pen = _domain_health_key(host, ctx, query_words)
+        has_snip_price = 0 if (d.snippet and snippet_offer_price(d.snippet).amount is not None) else 1
+        keyed.append(((health_bucket, yield_bucket, brand_rank, has_snip_price, occ, idx), d))
+    keyed.sort(key=lambda pair: pair[0])
+    return [d for _k, d in keyed]
 
 def _region_tld(region: str) -> str:
     """Country-code TLD suffix for a non-US ISO-3166 region code, or ''."""
@@ -216,11 +355,35 @@ def _candidate_relevant(q: Query, doc: Doc, *, require_specs: bool = True) -> bo
     return bool(accessories & query_words)
 
 
+_SLUG_PRODUCT_MARKERS = ("/p/", "/pd/", "/pdp/", "/buy/", "/artikel/")
+_SHOP_BUY_RE = re.compile(r"/shop/buy-[a-z0-9-]+/[a-z0-9][a-z0-9-]{3,}", re.I)
+_T_PRODUCT_RE = re.compile(r"/t/[a-z0-9-]{4,}/[a-z0-9-]{4,}", re.I)
+_CLEAN_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+){1,}(?:\.html?)?$", re.I)
+
+
+def _has_clean_product_slug(path: str, marker: str) -> bool:
+    """True when the segment after ``marker`` is a specific product slug (e.g.
+    ``/p/mx-master-3s`` or ``/buy/macbook-air-m3``) rather than a bare category."""
+    idx = path.find(marker)
+    if idx < 0:
+        return False
+    tail = path[idx + len(marker):].strip("/")
+    if not tail:
+        return False
+    seg = tail.split("/", 1)[0]
+    if len(seg) < 5 or seg in ("all", "new", "sale", "deals", "accessories"):
+        return False
+    return bool(_CLEAN_SLUG_RE.match(seg))
+
+
+@lru_cache(maxsize=4096)
 def is_product_url(url: str) -> bool:
     """Whether a URL has the path shape of one product's detail page.
 
     Only the path participates: a ``redirect=/search`` query does not turn a
-    detail page into catalog navigation. Offer-comparison detail routes are
+    detail page into catalog navigation. Offer-comparison detail routes and
+    clean-slug product paths under ``/p/``, ``/pd/``, ``/pdp/``, ``/buy/``,
+    ``/artikel/``, ``/shop/buy-<cat>/<slug>``, and ``/t/<slug>/<sku>`` are
     accepted by shape, while numeric list/category identifiers stay rejected.
     """
     try:
@@ -241,6 +404,12 @@ def is_product_url(url: str) -> bool:
         return False
     if any(m in path for m in _STRONG_MARKERS):
         return True
+    if _SHOP_BUY_RE.search(path) or _T_PRODUCT_RE.search(path):
+        return True
+    for m in _SLUG_PRODUCT_MARKERS:
+        if m in path:
+            if _has_product_id(path) or _has_clean_product_slug(path, m):
+                return True
     if any(m in path for m in _WEAK_MARKERS):
         return _has_product_id(path)
     return False
@@ -424,7 +593,7 @@ class MarketplaceItems(Provider):
     caps = frozenset({Capability.SHOPPING})
 
     def __init__(
-        self, domains: tuple[str, ...] = MARKETPLACES, *, max_pages: int = 8,
+        self, domains: tuple[str, ...] = (), *, max_pages: int = 8,
         detail_tier: int = 1,
     ) -> None:
         super().__init__()
@@ -453,8 +622,9 @@ class MarketplaceItems(Provider):
 
     async def find_items(self, q: Query, ctx: ProviderContext) -> list[Item]:
         """Search, fetch candidate product pages in parallel, extract items."""
-        if (getattr(ctx.settings, "items_vehicle_listings", False) and not q.domains
-                and self.domains == MARKETPLACES and is_vehicle_query(q.text)):
+        explicit_domains = tuple(q.domains or self.domains)
+        if (getattr(ctx.settings, "items_vehicle_listings", False) and not explicit_domains
+                and is_vehicle_query(q.text)):
             # A miss (no page, no matching car, every page refused) falls
             # through to the retail path: the query may not be a vehicle.
             try:
@@ -464,13 +634,23 @@ class MarketplaceItems(Provider):
             if found:
                 return found
         deadline = _items_deadline(ctx)
-        unscoped_intl = (
-            not q.domains
-            and self.domains == MARKETPLACES
-            and (q.region or "us").lower() != "us"
-        )
+        reg = (q.region or "us").lower()
+        unscoped_intl = not explicit_domains and reg != "us"
         tld = _region_tld(q.region) if unscoped_intl else ""
-        allowed = () if unscoped_intl else tuple(q.domains or self.domains)
+        allowed = explicit_domains
+        q_words = frozenset(re.findall(r"[a-z0-9]{2,}", q.text.lower()))
+        region_cur = _REGION_CURRENCY.get(reg, "USD")
+
+        # Zero-HTML storefront JSON search fast-path: when scoped domains are
+        # already known to run Shopify or WooCommerce, hit their public JSON
+        # search API directly (~4 KB JSON, ~100 ms, 0 SERP calls, 0 HTML).
+        direct_items: list[Item] = []
+        if explicit_domains and self.detail_tier < 2:
+            direct_items = await self._try_storefront_search_apis(
+                explicit_domains, q, ctx, region_cur, known_only=True
+            )
+            if len(direct_items) >= q.k or (direct_items and len(explicit_domains) == 1):
+                return direct_items[: q.k]
 
         def select(documents: list[Doc]) -> list[Doc]:
             relevant = [
@@ -478,22 +658,131 @@ class MarketplaceItems(Provider):
                 if not _domain_allowed(d.domain, q.exclude_domains)
                 and _candidate_relevant(q, d, require_specs=False)
             ]
-            if unscoped_intl:
-                raw = [
+            if explicit_domains:
+                in_scope = [
                     d for d in relevant
-                    if is_product_url(d.url)
-                    and not _domain_allowed(d.domain, _NON_RETAIL_HOSTS)
+                    if is_product_url(d.url) and _domain_allowed(d.domain, allowed)
                 ]
-                if tld:
-                    local = [d for d in raw if _domain_allowed(d.domain, (tld,))]
-                    # Local offers outrank an unrelated US storefront. Other
-                    # hosts remain a fallback only when no local detail exists.
-                    raw = local or raw
-                return raw[: self.max_pages]
-            return [
+                return _rank_candidates(in_scope, ctx, q_words)[: self.max_pages]
+            raw = [
                 d for d in relevant
-                if is_product_url(d.url) and _domain_allowed(d.domain, allowed)
-            ][: self.max_pages]
+                if is_product_url(d.url) and not _is_editorial_or_social(d.url)
+            ]
+            if unscoped_intl and tld:
+                # Accept ccTLD storefronts (*.de, *.co.uk, *.ch, ...) and
+                # localized paths of global brands (brand.com/de-de/...,
+                # brand.com/ch-de/...), without admitting unlocalized US .com pages.
+                raw = [
+                    d for d in raw
+                    if _domain_allowed(d.domain, (tld,)) or _url_locale_region(d.url) == reg
+                ]
+            elif reg == "us":
+                # Keep US unscoped lookups in USD markets rather than mixing in
+                # foreign ccTLD storefronts (e.g. .co.uk / .de / .ch) unless requested.
+                local_or_global = [
+                    d for d in raw
+                    if _url_locale_region(d.url) in ("", "us")
+                ]
+                raw = local_or_global or raw
+            return _rank_candidates(raw, ctx, q_words)[: self.max_pages]
+
+        async def fetch_batch(
+            batch: list[Doc], *, batch_allowed: tuple[str, ...],
+        ) -> tuple[list[Item], list[str], int, list[BaseException], int]:
+            domain_locks: dict[str, asyncio.Lock] = {}
+            browser_slots = asyncio.Semaphore(min(2, len(batch)))
+            region_cur = _REGION_CURRENCY.get(reg, "USD")
+            rem_start = max(0.0, deadline - time.monotonic())
+            # Bound individual cheap-tier candidates so one hung host cannot
+            # burn the full 30 s budget and starve the browser fallback tier.
+            cand_cap = (
+                min(8.0, max(2.5, rem_start * 0.55))
+                if (len(batch) > 1 and self.detail_tier < 2)
+                else rem_start
+            )
+
+            async def read_candidate(doc: Doc) -> list[Item]:
+                kw = {
+                    "allowed": batch_allowed,
+                    "query": q.text,
+                    "default_currency": _host_default_currency(doc.url or doc.domain, region_cur),
+                }
+                if self.detail_tier < 2:
+                    if cand_cap > 0 and cand_cap < rem_start:
+                        return await asyncio.wait_for(self._one(doc, ctx, **kw), timeout=cand_cap)
+                    return await self._one(doc, ctx, **kw)
+                dom = (doc.domain or urlsplit(doc.url).netloc).lower().removeprefix("www.")
+                lock = domain_locks.setdefault(dom, asyncio.Lock())
+                async with lock, browser_slots:
+                    return await self._one(doc, ctx, **kw)
+
+            tasks = [asyncio.ensure_future(read_candidate(d)) for d in batch]
+            task_to_doc = {t: d for t, d in zip(tasks, batch)}
+            pending_set = set(tasks)
+            done_set: set[asyncio.Task] = set()
+            # Adaptive quorum + grace early-exit: once enough verified offers
+            # across >=2 distinct domains (or >= q.k verified offers) have landed,
+            # give in-flight peers a brief grace window and return instead of
+            # waiting 15-30 s for the slowest stalled host.
+            quorum_n = (
+                min(max(1, q.k), max(2, min(3, len(batch) - 1)))
+                if len(batch) >= 3
+                else len(batch)
+            )
+            grace_s = float(getattr(getattr(ctx, "settings", None), "items_quorum_grace_s", 0.7) or 0.7)
+            verified_count = 0
+            verified_domains: set[str] = set()
+            grace_until: float | None = None
+
+            while pending_set:
+                now = time.monotonic()
+                cap_at = min(deadline, grace_until) if grace_until is not None else deadline
+                wait_for = cap_at - now
+                if wait_for <= 0:
+                    break
+                just_done, pending_set = await asyncio.wait(
+                    pending_set, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not just_done:
+                    break
+                done_set.update(just_done)
+                for t in just_done:
+                    if t.cancelled() or t.exception() is not None:
+                        continue
+                    got = t.result() or []
+                    for it in got:
+                        if it.verified and it.price.amount is not None:
+                            verified_count += 1
+                            verified_domains.add(it.domain or task_to_doc[t].domain)
+                if (
+                    grace_until is None
+                    and grace_s > 0
+                    and verified_count >= quorum_n
+                    and (len(verified_domains) >= 2 or verified_count >= q.k)
+                ):
+                    grace_until = min(deadline, time.monotonic() + grace_s)
+
+            for task in pending_set:
+                _discard_later(task)
+            results: list[Any] = []
+            for task in tasks:
+                if task in done_set and not task.cancelled():
+                    results.append(task.exception() or task.result())
+                else:
+                    results.append(asyncio.TimeoutError("find_items detail deadline"))
+            missing = [r for r in results if isinstance(r, NotFound)]
+            items_out: list[Item] = []
+            fails_out: list[str] = []
+            completed_out = 0
+            for d, result in zip(batch, results):
+                if isinstance(result, NotFound):
+                    completed_out += 1
+                elif isinstance(result, BaseException):
+                    fails_out.append(f"{d.domain}: {type(result).__name__}: {str(result)[:80]}")
+                else:
+                    completed_out += 1
+                    items_out.extend(result)
+            return items_out, fails_out, completed_out, missing, len(pending_set)
 
         remaining = deadline - time.monotonic()
         try:
@@ -514,59 +803,126 @@ class MarketplaceItems(Provider):
             # number for product links instead of returning the hubs as items.
             expanded = await self._expand_catalogs(q, docs, ctx, deadline, allowed, tld)
             candidates = select(expanded)
-        if not candidates:
-            return []
-
-        # Browser detail reads are expensive and a sidecar serializes one host
-        # anyway. Queue same-host candidates here rather than opening every tab
-        # and RPC at once (which starved the active challenge clear until the
-        # shared deadline). Two different hosts may still make progress.
-        domain_locks: dict[str, asyncio.Lock] = {}
-        browser_slots = asyncio.Semaphore(min(2, len(candidates)))
-
-        async def read_candidate(doc: Doc) -> list[Item]:
-            kw = {
-                "allowed": allowed,
-                "query": q.text,
-                "default_currency": _REGION_CURRENCY.get((q.region or "us").lower(), "USD"),
-            }
-            if self.detail_tier < 2:
-                return await self._one(doc, ctx, **kw)
-            dom = (doc.domain or urlsplit(doc.url).netloc).lower().removeprefix("www.")
-            lock = domain_locks.setdefault(dom, asyncio.Lock())
-            async with lock, browser_slots:
-                return await self._one(doc, ctx, **kw)
-
-        tasks = [asyncio.ensure_future(read_candidate(d)) for d in candidates]
-        remaining = max(0.0, deadline - time.monotonic())
-        done, pending = await asyncio.wait(tasks, timeout=remaining)
-        for task in pending:
-            _discard_later(task)
-        results = []
-        for task in tasks:
-            if task in done and not task.cancelled():
-                results.append(task.exception() or task.result())
-            else:
-                results.append(asyncio.TimeoutError("find_items detail deadline"))
-
-        # A discovery page can outlive the product it references. When every
-        # candidate is conclusively gone, preserve that answer instead of
-        # reporting a provider outage or repeating the same reads in a browser.
-        missing = [r for r in results if isinstance(r, NotFound)]
-        if results and len(missing) == len(results):
-            raise missing[0]
 
         items: list[Item] = []
         failures: list[str] = []
         completed = 0
-        for d, result in zip(candidates, results):
-            if isinstance(result, NotFound):
-                completed += 1
-            elif isinstance(result, BaseException):
-                failures.append(f"{d.domain}: {type(result).__name__}: {str(result)[:80]}")
-            else:
-                completed += 1
-                items.extend(result)
+        missing: list[BaseException] = []
+        pending_count = 0
+        if candidates:
+            items, failures, completed, missing, pending_count = await fetch_batch(
+                candidates, batch_allowed=allowed,
+            )
+        if direct_items:
+            seen_urls = {it.url for it in items}
+            items.extend(it for it in direct_items if it.url not in seen_urls)
+
+        # If scoped storefront discovery yielded no candidates at all, probe
+        # standard public Shopify/WooCommerce JSON search APIs on <=2 domains.
+        if (
+            not items
+            and not candidates
+            and explicit_domains
+            and len(explicit_domains) <= 2
+            and self.detail_tier < 2
+            and deadline - time.monotonic() > 1.0
+        ):
+            probed = await self._try_storefront_search_apis(
+                explicit_domains, q, ctx, region_cur, known_only=False
+            )
+            if probed:
+                items = probed
+
+        # SERP-snippet zero-fetch fallback (opt-in via items_snippet_fallback):
+        # when detail fetches blocked/timed out on candidates whose SERP snippet
+        # already carries an explicit price matching the query, emit clearly
+        # tagged unverified snippet offers instead of dropping the retailer.
+        if (
+            getattr(ctx.settings, "items_snippet_fallback", False)
+            and candidates
+            and len(items) < q.k
+            and not (len(missing) == len(candidates))
+        ):
+            expected_cur = _REGION_CURRENCY.get(reg) if unscoped_intl else None
+            seen_hosts = {(it.domain or "").lower() for it in items}
+            for cand in candidates:
+                if len(items) >= q.k:
+                    break
+                chost = (cand.domain or urlsplit(cand.url).netloc).lower().removeprefix("www.")
+                if chost in seen_hosts or not cand.snippet or not cand.title:
+                    continue
+                sp = snippet_offer_price(cand.snippet)
+                if sp.amount is None:
+                    continue
+                if expected_cur and sp.currency != expected_cur:
+                    continue
+                if not _candidate_relevant(q, cand):
+                    continue
+                seen_hosts.add(chost)
+                items.append(
+                    Item(
+                        title=cand.title[:400],
+                        url=cand.url,
+                        price=sp,
+                        seller=chost,
+                        source=chost,
+                        verified=False,
+                        identity=identity_for(title=cand.title, url=cand.url),
+                        meta={"tier": 0, "extraction": "serp_snippet", "unverified_snippet": True},
+                    )
+                )
+
+        # Shopping-intent query refinement (zero hardcoded domains): when an
+        # unscoped lookup returned review articles or gated pages with 0 priced
+        # offers, try one unscoped "buy" query to surface direct storefronts.
+        router = getattr(ctx, "router", None)
+        if (
+            not items
+            and not explicit_domains
+            and router is not None
+            and not (candidates and len(missing) == len(candidates))
+            and not re.search(r"\b(?:buy|price|shop|store|kaufen|acheter|preis)\b", q.text, re.I)
+            and deadline - time.monotonic() > 2.0
+        ):
+            try:
+                buy_domains = [tld] if (unscoped_intl and tld) else []
+                open_res = await _within(
+                    router.search(
+                        Query(
+                            text=f"{q.text} buy",
+                            intent="web",
+                            k=max(q.k * 2, 12),
+                            domains=buy_domains,
+                            exclude_domains=list(q.exclude_domains),
+                            locale=q.locale,
+                            region=q.region,
+                        ),
+                        allow_expensive=False,
+                    ),
+                    max(0.0, deadline - time.monotonic()),
+                    "open-web product discovery",
+                )
+                tried_urls = {d.url for d in candidates}
+                open_cands = [
+                    d for d in select(list(open_res.docs))
+                    if d.url not in tried_urls
+                ]
+                if open_cands and deadline - time.monotonic() > 0.5:
+                    open_items, _of, _oc, _om, _op = await fetch_batch(
+                        open_cands, batch_allowed=(),
+                    )
+                    if open_items:
+                        items = open_items
+            except Exception:  # noqa: BLE001 -- preserve primary pass outcome
+                pass
+
+        if not candidates and not items:
+            return []
+        # A discovery page can outlive the product it references. When every
+        # candidate is conclusively gone, preserve that answer instead of
+        # reporting a provider outage or repeating the same reads in a browser.
+        if candidates and len(missing) == len(candidates) and not items:
+            raise missing[0]
         if failures and not items:
             detail = (
                 f"all {len(candidates)} product pages failed"
@@ -574,13 +930,13 @@ class MarketplaceItems(Provider):
                 f"no priced offers; {len(failures)} of {len(candidates)} product pages failed"
             )
             raise ProviderError(self.name, detail + ": " + "; ".join(failures)[:400])
-        if pending and not items:
+        if pending_count and not items:
             raise ProviderError(
                 self.name,
-                f"product detail deadline left {len(pending)} of {len(candidates)} pages incomplete: "
+                f"product detail deadline left {pending_count} of {len(candidates)} pages incomplete: "
                 + "; ".join(failures)[:400],
             )
-        expected_currency = _REGION_CURRENCY.get((q.region or "us").lower()) if unscoped_intl else None
+        expected_currency = _REGION_CURRENCY.get(reg) if unscoped_intl else None
         if expected_currency:
             items = [it for it in items if it.price.currency == expected_currency]
         return items
@@ -591,36 +947,62 @@ class MarketplaceItems(Provider):
     VEHICLE_BUDGET_S = 30.0
 
     async def _vehicles(self, q: Query, ctx: ProviderContext) -> list[Item]:
-        """A vehicle query: results pages on the vehicle marketplaces, one
-        Item per car (VIN-keyed, so two trucks never merge), cheapest first."""
+        """A vehicle query: results pages on vehicle listing sites, one Item per
+        car (VIN-keyed, so two vehicles never merge), cheapest first.
+
+        Accepts any non-editorial listing page returned by unscoped web search
+        (so international & local dealer sites work without hardcoding); falls
+        back to ``VEHICLE_SITES`` / ``vehicle_urls`` only for US queries when
+        unscoped discovery found no listing page.
+        """
         text = q.text if _FOR_SALE.search(q.text) else f"{q.text} for sale"
+        reg = (q.region or "us").lower()
         docs: list[Doc] = []
         router = getattr(ctx, "router", None)
+
+        def _is_vehicle_listing_doc(d: Doc) -> bool:
+            if not d.url.startswith(("http://", "https://")):
+                return False
+            if _is_editorial_or_social(d.url) or is_product_url(d.url):
+                return False
+            return True
+
+        _veh_path_re = re.compile(
+            r"/(?:cars|vehicles|auto|autos|inventory|used|gebrauchtwagen|occasion|voitures)",
+            re.I,
+        )
+
         if router is not None:
-            # Unscoped first: eight ``site:`` terms make a 29-word query that
-            # one engine rejected as prose and another blocked (live), while
-            # the plain query's first page is vehicle marketplaces anyway.
             try:
-                res = await router.search(Query(text=text, intent="web", k=max(q.k * 2, 12)),
-                                          allow_expensive=False)
-                docs = [d for d in res.docs if _domain_allowed(d.domain, VEHICLE_SITES)]
-            except Exception:  # noqa: BLE001 -- the scoped search decides
+                res = await router.search(
+                    Query(text=text, intent="web", k=max(q.k * 2, 12), locale=q.locale, region=q.region),
+                    allow_expensive=False,
+                )
+                docs = [d for d in res.docs if _is_vehicle_listing_doc(d)]
+                # Prioritize URLs whose path looks like a vehicle inventory/SRP.
+                docs.sort(
+                    key=lambda d: (
+                        0 if _veh_path_re.search(urlsplit(d.url).path) else 1,
+                        _domain_health_key(d.domain, ctx)[1],
+                    )
+                )
+            except Exception:  # noqa: BLE001 -- the fallback decides
                 docs = []
-        if not docs:
+        if not docs and reg == "us":
             try:
                 docs = await self._discover(
                     Query(text=text, intent="shopping", k=q.k, domains=list(VEHICLE_SITES)), ctx)
             except Exception:  # noqa: BLE001 -- the direct pages below still answer
                 docs = []
-        if not any(_domain_allowed(d.domain, VEHICLE_SITES) for d in docs):
+        if not docs and reg == "us":
             # No engine found a vehicle page (or every engine refused): ask
-            # the marketplaces directly.
+            # the US fallback marketplaces directly.
             docs = [Doc(url=u, title=q.text, source=self.name) for u in vehicle_urls(q.text)]
         seen: set[str] = set()
         pages: list[Doc] = []
         for d in docs:
             # One page per site first: each site's results repeat across its URLs.
-            if _domain_allowed(d.domain, VEHICLE_SITES) and d.domain not in seen:
+            if d.domain and d.domain not in seen:
                 seen.add(d.domain)
                 pages.append(d)
         pages = pages[: self.VEHICLE_PAGES]
@@ -636,15 +1018,41 @@ class MarketplaceItems(Provider):
                 it.meta["tier"] = res.tier
             return items
 
-        # One deadline for all pages, and no waiting on a cancelled fetch to
-        # unwind (wait_for does; a browser pass took 90 s to let go live): the
-        # pages that answered in time are the answer.
+        # Quorum + grace early-exit for vehicle results pages: once enough cars
+        # across >=2 sites arrive, wait at most 1.0 s for peers instead of
+        # burning the full 30 s budget on one stalled browser-gated dealer site.
         tasks = [asyncio.ensure_future(one(d)) for d in pages]
-        done, pending = await asyncio.wait(tasks, timeout=self.VEHICLE_BUDGET_S)
-        for t in pending:
+        pending_set = set(tasks)
+        done_set: set[asyncio.Task] = set()
+        end_at = time.monotonic() + self.VEHICLE_BUDGET_S
+        grace_until: float | None = None
+        cars_in = 0
+        sites_in = 0
+        quorum_cars = max(5, q.k)
+        while pending_set:
+            now = time.monotonic()
+            cap_at = min(end_at, grace_until) if grace_until is not None else end_at
+            wait_for = cap_at - now
+            if wait_for <= 0:
+                break
+            just_done, pending_set = await asyncio.wait(
+                pending_set, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not just_done:
+                break
+            done_set.update(just_done)
+            for t in just_done:
+                if not t.cancelled() and t.exception() is None:
+                    got = t.result() or []
+                    if got:
+                        cars_in += len(got)
+                        sites_in += 1
+            if grace_until is None and cars_in >= quorum_cars and sites_in >= 2:
+                grace_until = min(end_at, time.monotonic() + 1.0)
+        for t in pending_set:
             t.add_done_callback(lambda f: f.cancelled() or f.exception())
             t.cancel()
-        results = [t.exception() or t.result() if t in done and not t.cancelled()
+        results = [t.exception() or t.result() if t in done_set and not t.cancelled()
                    else asyncio.TimeoutError(f"over {self.VEHICLE_BUDGET_S:.0f} s") for t in tasks]
         items: list[Item] = []
         failures: list[str] = []
@@ -675,11 +1083,11 @@ class MarketplaceItems(Provider):
             host = doc.domain
             if not doc.url.startswith(("http://", "https://")) or doc.url in seen:
                 continue
-            if _domain_allowed(host, _NON_RETAIL_HOSTS):
+            if _is_editorial_or_social(doc.url):
                 continue
             if allowed and not _domain_allowed(host, allowed):
                 continue
-            if tld and not _domain_allowed(host, (tld,)):
+            if tld and not (_domain_allowed(host, (tld,)) or _url_locale_region(doc.url) == (q.region or "").lower()):
                 continue
             seen.add(doc.url)
             seeds.append(doc)
@@ -734,32 +1142,59 @@ class MarketplaceItems(Provider):
                     f"discovery already failed for this lookup: {extra['product_discovery_error']}",
                 )
         reg = (q.region or "us").lower()
-        unscoped_intl = (
-            not q.domains
-            and self.domains == MARKETPLACES
-            and reg != "us"
-        )
+        explicit_domains = tuple(q.domains or self.domains)
+        unscoped_intl = not explicit_domains and reg != "us"
+        tld = _region_tld(reg) if unscoped_intl else ""
+        if explicit_domains:
+            q_words = frozenset(re.findall(r"[a-z0-9]{2,}", q.text.lower()))
+            disc_domains = sorted(explicit_domains, key=lambda d: _domain_health_key(d, ctx, q_words))
+        else:
+            disc_domains = []
         scoped = Query(
             text=q.text,
             intent="web",
-            k=max(q.k * 2, 16 if unscoped_intl else 12),
-            domains=[] if unscoped_intl else list(q.domains or self.domains),
-            # Non-retail/reference hosts are filtered after fusion below. Adding
-            # that whole set as -site: operators makes the SERP look like prose
-            # and triggers provider walls; only caller-supplied exclusions go out.
+            k=max(q.k * 2, 16),
+            domains=disc_domains,
+            # Non-retail/reference paths are filtered after fusion below.
             exclude_domains=list(q.exclude_domains),
             locale=q.locale,
             region=q.region,
         )
         router = getattr(ctx, "router", None)
         if router is not None:
-            # One fan-out only. Router.search_wall_rescue already owns its one
+            # One fan-out first. Router.search_wall_rescue already owns its one
             # browser-backed SERP rescue; repeating the whole fan-out here and
             # again in SidecarListings amplified one failure into four health
             # strikes and poisoned later queries on the shared engine.
             res = await router.search(scoped, allow_expensive=False)
-            if res.docs:
-                return res.docs
+            docs = list(res.docs)
+            # Only supplement with ccTLD-scoped discovery when the unscoped
+            # query didn't already surface a local product page (saves a full
+            # SERP round-trip on the common case).
+            if unscoped_intl and tld and not any(
+                is_product_url(d.url) and (urlsplit(d.url).hostname or "").lower().endswith(f".{tld}")
+                for d in docs
+            ):
+                try:
+                    tld_res = await router.search(
+                        Query(
+                            text=q.text,
+                            intent="web",
+                            k=max(q.k * 2, 16),
+                            domains=[tld],
+                            exclude_domains=list(q.exclude_domains),
+                            locale=q.locale,
+                            region=q.region,
+                        ),
+                        allow_expensive=False,
+                    )
+                    if tld_res.docs:
+                        seen_urls = {d.url for d in tld_res.docs}
+                        docs = list(tld_res.docs) + [d for d in docs if d.url not in seen_urls]
+                except Exception:  # noqa: BLE001 -- keep unscoped docs if ccTLD pass fails
+                    pass
+            if docs:
+                return docs
             if not getattr(res, "used", ()) and (res.failed or getattr(res, "skipped", {})):
                 raise ProviderError(
                     self.name,
@@ -776,6 +1211,292 @@ class MarketplaceItems(Provider):
         except ProviderError as exc:
             raise ProviderError(self.name, f"discovery failed: {exc}") from exc
 
+    async def _try_shopify_suggest(
+        self,
+        domain: str,
+        q: Query,
+        ctx: ProviderContext,
+        default_currency: str,
+    ) -> list[Item]:
+        """Query a Shopify storefront's public ``/search/suggest.json`` endpoint."""
+        from urllib.parse import quote_plus
+        from .. import _fastjson as _fjson
+
+        host = domain.strip().lower().removeprefix("www.")
+        if not host or "." not in host:
+            return []
+        url = (
+            f"https://{host}/search/suggest.json?q={quote_plus(q.text)}"
+            f"&resources[type]=product&resources[limit]={min(max(q.k, 4), 10)}"
+        )
+        try:
+            res = await ctx.ladder.fetch(url, max_tier=1)
+        except Exception:  # noqa: BLE001
+            return []
+        if int(getattr(res, "status", 0) or 0) != 200:
+            return []
+        try:
+            data = _fjson.loads(res.body or "")
+        except ValueError:
+            return []
+        products = (
+            ((data.get("resources") or {}).get("results") or {}).get("products")
+            if isinstance(data, dict)
+            else None
+        )
+        if not isinstance(products, list) or not products:
+            return []
+        profiles = getattr(getattr(ctx, "ladder", None), "profiles", None)
+        out: list[Item] = []
+        cur = _host_default_currency(host, default_currency)
+        for p in products:
+            if not isinstance(p, dict):
+                continue
+            title = str(p.get("title") or "").strip()[:400]
+            raw_url = str(p.get("url") or "").strip()
+            if not title or not raw_url:
+                continue
+            full_url = urljoin(f"https://{host}/", raw_url)
+            raw_p = p.get("price") or p.get("price_min")
+            try:
+                amt = float(str(raw_p).replace(",", "").strip())
+            except (TypeError, ValueError):
+                continue
+            if not (0 < amt < 10_000_000):
+                continue
+            if p.get("available") is False:
+                continue
+            if not _candidate_relevant(q, Doc(url=full_url, title=title, snippet=str(p.get("body") or ""))):
+                continue
+            brand = str(p.get("vendor") or "")[:120]
+            img = str(p.get("image") or "")[:500]
+            out.append(
+                Item(
+                    title=title,
+                    url=full_url,
+                    price=Price(amount=amt, currency=cur, raw=str(raw_p)),
+                    brand=brand,
+                    seller=host,
+                    availability="InStock",
+                    image=img,
+                    source=host,
+                    verified=True,
+                    identity=identity_for(brand=brand, title=title, url=full_url),
+                    meta={"tier": res.tier, "extraction": "shopify_suggest"},
+                )
+            )
+        if out and profiles is not None and hasattr(profiles, "record_item_yield"):
+            try:
+                profiles.record_item_yield(host, len(out), platform="shopify")
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+    async def _try_woocommerce_store_api(
+        self,
+        domain: str,
+        q: Query,
+        ctx: ProviderContext,
+        default_currency: str,
+        *,
+        slug: str = "",
+    ) -> list[Item]:
+        """Query a WooCommerce store's public ``/wp-json/wc/store/v1/products`` API."""
+        from urllib.parse import quote_plus
+        from .. import _fastjson as _fjson
+
+        host = domain.strip().lower().removeprefix("www.")
+        if not host or "." not in host:
+            return []
+        if slug:
+            url = f"https://{host}/wp-json/wc/store/v1/products?slug={quote_plus(slug)}"
+        else:
+            url = (
+                f"https://{host}/wp-json/wc/store/v1/products?search={quote_plus(q.text)}"
+                f"&per_page={min(max(q.k, 4), 10)}"
+            )
+        try:
+            res = await ctx.ladder.fetch(url, max_tier=1)
+        except Exception:  # noqa: BLE001
+            return []
+        if int(getattr(res, "status", 0) or 0) != 200:
+            return []
+        try:
+            rows = _fjson.loads(res.body or "")
+        except ValueError:
+            return []
+        if not isinstance(rows, list) or not rows:
+            return []
+        profiles = getattr(getattr(ctx, "ladder", None), "profiles", None)
+        out: list[Item] = []
+        fallback_cur = _host_default_currency(host, default_currency)
+        for p in rows:
+            if not isinstance(p, dict):
+                continue
+            title = str(p.get("name") or "").strip()[:400]
+            full_url = str(p.get("permalink") or "").strip()
+            if not title or not full_url:
+                continue
+            if p.get("is_in_stock") is False:
+                continue
+            prices = p.get("prices") if isinstance(p.get("prices"), dict) else {}
+            raw_minor = prices.get("price") or prices.get("sale_price") or prices.get("regular_price")
+            try:
+                minor_unit = int(prices.get("currency_minor_unit", 2))
+                amt = float(str(raw_minor).strip()) / (10 ** max(0, minor_unit))
+            except (TypeError, ValueError):
+                continue
+            if not (0 < amt < 10_000_000):
+                continue
+            cur = str(prices.get("currency_code") or fallback_cur).upper()[:3] or fallback_cur
+            if q.text and not _candidate_relevant(q, Doc(url=full_url, title=title, snippet="")):
+                continue
+            sku = str(p.get("sku") or "")
+            img = ""
+            imgs = p.get("images") or []
+            if isinstance(imgs, list) and imgs and isinstance(imgs[0], dict):
+                img = str(imgs[0].get("src") or "")[:500]
+            out.append(
+                Item(
+                    title=title,
+                    url=full_url,
+                    price=Price(amount=round(amt, 2), currency=cur, raw=str(amt)),
+                    seller=host,
+                    availability="InStock",
+                    image=img,
+                    source=host,
+                    verified=True,
+                    identity=identity_for(mpn=sku, title=title, url=full_url),
+                    meta={"tier": res.tier, "extraction": "woocommerce_api"},
+                )
+            )
+        if out and profiles is not None and hasattr(profiles, "record_item_yield"):
+            try:
+                profiles.record_item_yield(host, len(out), platform="woocommerce")
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+    async def _try_storefront_search_apis(
+        self,
+        domains: tuple[str, ...],
+        q: Query,
+        ctx: ProviderContext,
+        default_currency: str,
+        *,
+        known_only: bool = True,
+    ) -> list[Item]:
+        """Fan out direct JSON search calls for Shopify / WooCommerce domains."""
+        profiles = getattr(getattr(ctx, "ladder", None), "profiles", None)
+        coros = []
+        for raw in domains[:4]:
+            host = raw.strip().lower().removeprefix("www.")
+            if not host or "." not in host:
+                continue
+            platform = ""
+            if profiles is not None and hasattr(profiles, "get"):
+                try:
+                    platform = str(getattr(profiles.get(host), "store_platform", "") or "")
+                except Exception:  # noqa: BLE001
+                    platform = ""
+            if platform == "shopify":
+                coros.append(self._try_shopify_suggest(host, q, ctx, default_currency))
+            elif platform == "woocommerce":
+                coros.append(self._try_woocommerce_store_api(host, q, ctx, default_currency))
+            elif not known_only:
+                coros.append(self._try_shopify_suggest(host, q, ctx, default_currency))
+                coros.append(self._try_woocommerce_store_api(host, q, ctx, default_currency))
+        if not coros:
+            return []
+        batches = await asyncio.gather(*coros, return_exceptions=True)
+        out: list[Item] = []
+        seen: set[str] = set()
+        for b in batches:
+            if isinstance(b, list):
+                for it in b:
+                    if it.url not in seen:
+                        seen.add(it.url)
+                        out.append(it)
+        return out
+
+    async def _try_shopify_json(
+        self,
+        url: str,
+        ctx: ProviderContext,
+        *,
+        landed: str,
+        default_currency: str,
+        query: str,
+    ) -> list[Item] | None:
+        """Generic Shopify JSON fast-path (<product_url>.json -> ~3 KB structured
+        product with exact variant price, barcode/GTIN, vendor, availability).
+        Activated automatically once DomainStore learns store_platform='shopify'."""
+        parts = urlsplit(url)
+        if "/products/" not in parts.path.lower() or parts.path.lower().endswith(".json"):
+            return None
+        json_url = f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}.json"
+        try:
+            res = await ctx.ladder.fetch(json_url, max_tier=1)
+        except Exception:  # noqa: BLE001
+            return None
+        if int(getattr(res, "status", 0) or 0) != 200:
+            return None
+        try:
+            import json as _json
+
+            data = _json.loads(res.body or "")
+        except Exception:  # noqa: BLE001
+            return None
+        prod = data.get("product") if isinstance(data, dict) else None
+        if not isinstance(prod, dict) or not prod.get("title"):
+            return None
+        title = str(prod.get("title") or "")[:400]
+        brand = str(prod.get("vendor") or "")[:120]
+        variants = prod.get("variants") or []
+        if not isinstance(variants, list) or not variants:
+            return None
+        out: list[Item] = []
+        for v in variants[:6]:
+            if not isinstance(v, dict):
+                continue
+            raw_p = v.get("price")
+            try:
+                amt = float(str(raw_p).replace(",", "").strip())
+            except (TypeError, ValueError):
+                continue
+            if not (0 < amt < 10_000_000):
+                continue
+            avail = "InStock" if v.get("available", True) is not False else "OutOfStock"
+            if _is_stale_availability(avail):
+                continue
+            vtitle = str(v.get("title") or "").strip()
+            full_title = f"{title} - {vtitle}" if (vtitle and vtitle.lower() != "default title") else title
+            if query and not _candidate_relevant(Query(text=query), Doc(url=url, title=full_title, snippet="")):
+                continue
+            barcode = str(v.get("barcode") or "")
+            sku = str(v.get("sku") or "")
+            img = ""
+            imgs = prod.get("images") or []
+            if isinstance(imgs, list) and imgs and isinstance(imgs[0], dict):
+                img = str(imgs[0].get("src") or "")[:500]
+            out.append(
+                Item(
+                    title=full_title[:400],
+                    url=url,
+                    price=Price(amount=amt, currency=default_currency, raw=str(raw_p)),
+                    brand=brand,
+                    seller=landed,
+                    availability=avail,
+                    image=img,
+                    source=landed,
+                    verified=True,
+                    identity=identity_for(gtin=barcode, mpn=sku, brand=brand, title=full_title, url=url),
+                    meta={"tier": res.tier, "extraction": "shopify_json"},
+                )
+            )
+            break  # primary in-stock variant
+        return out or None
+
     async def _one(
         self,
         doc: Doc,
@@ -786,6 +1507,36 @@ class MarketplaceItems(Provider):
         default_currency: str = "USD",
     ) -> list[Item]:
         """Read one landed detail page and verify only its own priced offer."""
+        profiles = getattr(getattr(ctx, "ladder", None), "profiles", None)
+        doc_host = (doc.domain or urlsplit(doc.url).netloc).lower().split(":", 1)[0].removeprefix("www.")
+        # Generic Shopify / WooCommerce JSON fast-paths when this host's
+        # storefront platform was previously learned in DomainStore.
+        known_platform = ""
+        if self.detail_tier < 2 and profiles is not None and hasattr(profiles, "get") and doc_host:
+            try:
+                known_platform = str(getattr(profiles.get(doc_host), "store_platform", "") or "")
+            except Exception:  # noqa: BLE001
+                known_platform = ""
+        if known_platform == "shopify":
+            sh_cur = _host_default_currency(doc.url or doc_host, default_currency)
+            sh_items = await self._try_shopify_json(
+                doc.url, ctx, landed=doc_host, default_currency=sh_cur, query=query
+            )
+            if sh_items:
+                if hasattr(profiles, "record_item_yield"):
+                    profiles.record_item_yield(doc_host, len(sh_items), platform="shopify")
+                return sh_items
+        elif known_platform == "woocommerce":
+            parts_u = urlsplit(doc.url)
+            slug = parts_u.path.rstrip("/").rsplit("/", 1)[-1]
+            if slug and len(slug) >= 2:
+                wc_cur = _host_default_currency(doc.url or doc_host, default_currency)
+                wc_items = await self._try_woocommerce_store_api(
+                    doc_host, Query(text=query), ctx, wc_cur, slug=slug
+                )
+                if wc_items:
+                    return wc_items
+
         fetch_kw: dict[str, Any] = {"max_tier": self.detail_tier}
         extra = getattr(ctx, "extra", {}) or {}
         if self.detail_tier == 2 and isinstance(extra, dict) and "product_discovery_docs" in extra:
@@ -793,35 +1544,66 @@ class MarketplaceItems(Provider):
             # another full climb for every browser candidate repeats those same
             # failures inside the shared deadline; continue at the render tier.
             fetch_kw["force_tier"] = 2
-        res = await ctx.ladder.fetch(doc.url, **fetch_kw)
+        from ..net.ladder import BODY_SOFT_CAP
+
+        cap_kb = int(getattr(ctx.settings, "items_detail_soft_cap_kb", 1024) or 0)
+        soft_tok = (
+            BODY_SOFT_CAP.set((cap_kb * 1024, []))
+            if (self.detail_tier < 2 and cap_kb > 0 and BODY_SOFT_CAP.get() is None)
+            else None
+        )
+        try:
+            res = await ctx.ladder.fetch(doc.url, **fetch_kw)
+        finally:
+            if soft_tok is not None:
+                BODY_SOFT_CAP.reset(soft_tok)
         page = res.final_url or doc.url
         landed = urlsplit(page).netloc.lower().removeprefix("www.")
         if allowed and landed and not _domain_allowed(landed, allowed):
             raise ProviderError(self.name, f"{doc.domain}: redirected off-scope to {landed}")
         if not is_product_url(page):
             return []
+        default_currency = _host_default_currency(page, default_currency)
 
         body = res.body or ""
         from ..net.blocks import classify, is_captcha_url
 
-        verdict = classify(
-            int(getattr(res, "status", 200) or 200),
-            {"content-type": getattr(res, "content_type", "") or ""},
-            body,
-            content_type=getattr(res, "content_type", "") or "",
-        )
-        if verdict.blocked or (not verdict.ok and is_captcha_url(page)):
-            raise Blocked(
-                verdict.reason if verdict.blocked else "url:captcha",
-                verdict.vendor,
+        if getattr(res, "_classified_ok", False) and int(getattr(res, "status", 200) or 200) == 200:
+            if is_captcha_url(page):
+                raise Blocked("url:captcha", None, 200)
+        else:
+            verdict = classify(
                 int(getattr(res, "status", 200) or 200),
+                {"content-type": getattr(res, "content_type", "") or ""},
+                body,
+                content_type=getattr(res, "content_type", "") or "",
             )
-        if verdict.reason in ("http_404", "http_410"):
-            # A confirmed missing item has no offer to extract. Unrelated
-            # recommendation cards on that page must never become the requested
-            # product's price. Thin-but-valid product markup still gets the
-            # normal extraction path below.
-            raise NotFound(page, status=410 if verdict.reason == "http_410" else 404)
+            if verdict.blocked or (not verdict.ok and is_captcha_url(page)):
+                raise Blocked(
+                    verdict.reason if verdict.blocked else "url:captcha",
+                    verdict.vendor,
+                    int(getattr(res, "status", 200) or 200),
+                )
+            if verdict.reason in ("http_404", "http_410"):
+                # A confirmed missing item has no offer to extract. Unrelated
+                # recommendation cards on that page must never become the requested
+                # product's price. Thin-but-valid product markup still gets the
+                # normal extraction path below.
+                raise NotFound(page, status=410 if verdict.reason == "http_410" else 404)
+
+        detected_platform = ""
+        if "cdn.shopify.com" in body or "Shopify.theme" in body:
+            detected_platform = "shopify"
+        elif "woocommerce" in body[:200_000].lower():
+            detected_platform = "woocommerce"
+
+        def _record_yield(items_found: list[Item]) -> list[Item]:
+            if profiles is not None and hasattr(profiles, "record_item_yield") and landed:
+                try:
+                    profiles.record_item_yield(landed, len(items_found), platform=detected_platform)
+                except Exception:  # noqa: BLE001
+                    pass
+            return items_found
 
         def page_items(items: list[Item], extraction: str) -> list[Item]:
             from ..fuse import canonical_url
@@ -841,10 +1623,16 @@ class MarketplaceItems(Provider):
             if not priced:
                 return []
             own = [it for it in priced if canonical_url(it.url) == canonical_url(page)]
-            # Multiple unrelated nodes are a carousel/list, not offers for the
-            # requested detail page. A single node with a canonical/offer alias
-            # remains valid on a recognized detail route.
-            selected = own or (priced if len(priced) == 1 else [])
+            if own:
+                selected = own
+            elif len(priced) == 1:
+                selected = priced
+            elif query and (_OFFER_DETAIL_PATH.search(urlsplit(page).path.lower()) or len({it.seller for it in priced if it.seller}) >= 2):
+                # Multi-offer comparison/aggregator page: every remaining item
+                # passed strict _candidate_relevant filtering for this query.
+                selected = priced[:8]
+            else:
+                selected = []
             for item in selected:
                 item.verified = True
                 item.meta["tier"] = res.tier
@@ -869,9 +1657,9 @@ class MarketplaceItems(Provider):
             items = items_from_html(body, page, source=landed, **currency_kw)
         selected = page_items(items, "jsonld")
         if selected:
-            return selected
+            return _record_yield(selected)
         if unavailable_only(items):
-            return []
+            return _record_yield([])
 
         # State-backed storefronts publish the same offer outside JSON-LD.
         # Generic embedded/DOM extraction requires title and detail-page context
@@ -886,19 +1674,22 @@ class MarketplaceItems(Provider):
         )
         selected = page_items(embedded, "embedded")
         if selected:
-            return selected
+            return _record_yield(selected)
         if unavailable_only(embedded):
-            return []
+            return _record_yield([])
 
         price = price_from_meta(body, default_currency=default_currency)
         extraction = "meta"
         if price.amount is None:
+            # skip_embedded=True avoids re-scanning multi-MB HTML + JSON islands
+            # a second time right after embedded_items_from_html() above.
             price = await asyncio.to_thread(
                 price_from_detail_html,
                 body,
                 page,
                 title=doc.title,
                 default_currency=default_currency,
+                skip_embedded=True,
             )
             extraction = "detail_page"
         # price_from_meta/price_from_detail_html already apply the regional
@@ -915,11 +1706,11 @@ class MarketplaceItems(Provider):
             price = snippet_offer_price(doc.snippet)
             page_verified = False
         if not doc.title or price.amount is None:
-            return []
+            return _record_yield([])
         verified = page_verified
         if not verified and query and not _candidate_relevant(Query(text=query), doc):
-            return []
-        return [
+            return _record_yield([])
+        return _record_yield([
             Item(
                 title=doc.title,
                 url=page,
@@ -930,7 +1721,7 @@ class MarketplaceItems(Provider):
                 identity=identity_for(title=doc.title, url=page),
                 meta={"tier": res.tier, "extraction": extraction if verified else "snippet_fallback"},
             )
-        ]
+        ])
 
 
 class SidecarListings(Provider):

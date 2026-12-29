@@ -1,6 +1,6 @@
 [project]
 name = "searchio"
-version = "0.5.0"
+version = "0.6.0"
 description = "LLM-assisted search: a research swarm over a blocking-resistant acquisition ladder."
 readme = "README.md"
 license = "Apache-2.0"
@@ -46,6 +46,7 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "respx>=0.21"]
 # still installs and runs with an empty environment; the server errors clearly
 # if the SDK is missing.
 mcp = ["mcp>=1.8,<2"]
+fast = ["orjson>=3.10"]
 
 [project.scripts]
 # fastcli hands `search --json` to a running `searchio serve` when

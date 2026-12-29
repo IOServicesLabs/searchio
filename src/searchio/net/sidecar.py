@@ -39,6 +39,7 @@ from typing import Any
 
 import httpx
 
+from .. import _fastjson as _fjson
 from ..errors import SidecarUnavailable, SidecarVerbError
 
 #: sidecar_fast_probe: a closed LOCAL port is asked with a 0.25 s connect
@@ -1021,7 +1022,14 @@ class SidecarClient:
             # which leaked its pool for the life of the process.
             async with self._start_lock:
                 if self._client is None:
-                    self._client = httpx.AsyncClient(timeout=self.request_timeout_s)
+                    self._client = httpx.AsyncClient(
+                        timeout=self.request_timeout_s,
+                        limits=httpx.Limits(
+                            max_connections=32,
+                            max_keepalive_connections=16,
+                            keepalive_expiry=60.0,
+                        ),
+                    )
         self._id += 1
         payload = {"jsonrpc": "2.0", "id": self._id, "method": verb, "params": params}
         headers = {"Content-Type": "application/json"}
@@ -1030,7 +1038,7 @@ class SidecarClient:
         try:
             r = await self._client.post(
                 f"{base}/rpc",
-                content=json.dumps(payload),
+                content=_fjson.dumps_bytes(payload),
                 headers=headers,
                 timeout=timeout or self.request_timeout_s,
             )
@@ -1042,7 +1050,7 @@ class SidecarClient:
             self._verified_url = ""
             raise SidecarUnavailable(f"{verb}: HTTP {r.status_code}")
         try:
-            body = r.json()
+            body = _fjson.loads(r.content) if hasattr(r, "content") and isinstance(r.content, (bytes, bytearray)) else r.json()
         except ValueError as exc:
             # A 200 that is not JSON is not the sidecar answering (a proxy
             # page, a half-written body): SidecarUnavailable is the class

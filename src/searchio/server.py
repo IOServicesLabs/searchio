@@ -28,6 +28,7 @@ from fastapi import Request, FastAPI, HTTPException, Query as QueryParam
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from . import _fastjson as _fjson
 from .config import get_settings
 from .engine import Engine
 from .errors import Blocked, ConfigError, NotFound, SearchioError, TargetRefused, TranscriptError
@@ -60,7 +61,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="searchio",
-    version="0.5.0",
+    version="0.6.0",
     description="LLM-assisted search over a blocking-resistant acquisition ladder.",
     lifespan=lifespan,
 )
@@ -120,6 +121,8 @@ class _EnterpriseASGIMiddleware:
                     status_code = int(message.get("status", 200))
                     headers = list(message.get("headers") or ())
                     headers.append((b"x-request-id", req_id.encode("latin-1")))
+                    dur_ms = (time.monotonic() - t0) * 1000.0
+                    headers.append((b"server-timing", f"total;dur={dur_ms:.1f}".encode("latin-1")))
                     message = {**message, "headers": headers}
                 await send(message)
 
@@ -128,7 +131,7 @@ class _EnterpriseASGIMiddleware:
             if getattr(s, "server_json_logs", False):
                 elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 _http_log.info(
-                    json.dumps(
+                    _fjson.dumps(
                         {
                             "event": "http_request",
                             "request_id": req_id,
@@ -136,8 +139,7 @@ class _EnterpriseASGIMiddleware:
                             "path": path,
                             "status": status_code,
                             "elapsed_ms": elapsed_ms,
-                        },
-                        separators=(",", ":"),
+                        }
                     )
                 )
             _REQ_ID.reset(tok)
@@ -255,6 +257,105 @@ async def search(
     }
 
 
+@app.get("/search_read")
+async def search_read(
+    q: str = QueryParam(..., min_length=1, max_length=2000, description="Query text."),
+    intent: str = QueryParam("auto", max_length=32),
+    k: int = QueryParam(8, ge=1, le=30),
+    read_top_k: int = QueryParam(3, ge=0, le=8),
+    max_passage_chars: int = QueryParam(1500, ge=200, le=12000),
+    domains: str = QueryParam("", max_length=2000),
+    freshness: str = QueryParam("all", max_length=8),
+    locale: str = QueryParam("", max_length=35),
+    fresh: bool = QueryParam(False),
+) -> dict:
+    """One-shot search + top-K parallel read + BM25 query-focused passage extraction."""
+    q = q.strip()
+    if not q:
+        raise HTTPException(422, "q is blank")
+    intent = intent.strip().lower()
+    freshness = freshness.strip().lower()
+    if freshness not in ("all", "day", "week", "month", "year"):
+        raise HTTPException(422, f"freshness must be all|day|week|month|year, got {freshness!r}")
+    eng = engine()
+    try:
+        res = await eng.search_and_read(
+            q,
+            intent=intent,
+            k=k,
+            read_top_k=read_top_k,
+            max_passage_chars=max_passage_chars,
+            domains=[d.strip() for d in domains.split(",") if d.strip()],
+            freshness=freshness,
+            locale=locale,
+            fresh=fresh,
+        )
+    except (SearchioError, ValidationError) as exc:
+        raise _http_error(exc) from exc
+    skipped = dict(getattr(res, "skipped", None) or {})
+    if not res.docs and not res.used and (res.failed or skipped):
+        raise HTTPException(503, {"error": ("all providers failed" if res.failed
+                                            else "all providers cooling down"),
+                                  "providers_failed": dict(res.failed),
+                                  "providers_skipped": skipped})
+    return {
+        "query": q,
+        "intent": intent,
+        "elapsed_ms": res.elapsed_ms,
+        "providers_used": res.used,
+        "providers_failed": res.failed,
+        "providers_skipped": skipped,
+        "results": [d.model_dump() for d in res.docs],
+    }
+
+
+class _BatchSearchRequest(BaseModel):
+    queries: list[str] = Field(..., min_length=1, max_length=20)
+    intent: str = Field("web", max_length=32)
+    k: int = Field(10, ge=1, le=30)
+    freshness: str = Field("all", max_length=8)
+    locale: str = Field("", max_length=35)
+
+
+class _BatchReadRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=20)
+
+
+@app.post("/search_many")
+async def search_many_route(req: _BatchSearchRequest) -> dict:
+    """Run multiple web searches concurrently in a single HTTP round trip."""
+    eng = engine()
+    results = await eng.search_many(
+        req.queries, intent=req.intent, k=req.k, freshness=req.freshness, locale=req.locale
+    )
+    out = []
+    for q_text, r in zip(req.queries, results):
+        if isinstance(r, BaseException):
+            out.append({"query": q_text, "error": str(r)[:300], "results": []})
+        else:
+            out.append({
+                "query": q_text,
+                "elapsed_ms": r.elapsed_ms,
+                "providers_used": r.used,
+                "results": [d.model_dump(exclude={"text"}) for d in r.docs],
+            })
+    return {"count": len(out), "batches": out}
+
+
+@app.post("/read_many")
+async def read_many_route(req: _BatchReadRequest) -> dict:
+    """Fetch and extract multiple URLs concurrently in a single HTTP round trip."""
+    eng = engine()
+    docs = await eng.read_many(req.urls)
+    out = []
+    for u, d in zip(req.urls, docs):
+        if isinstance(d, BaseException):
+            out.append({"url": u, "error": str(d)[:300]})
+        else:
+            out.append(d.model_dump())
+    return {"count": len(out), "documents": out}
+
+
 def _refuse_if_cooling(eng, intent: str) -> None:
     """503 when an empty item result is a provider cooldown, not an absence.
 
@@ -262,13 +363,30 @@ def _refuse_if_cooling(eng, intent: str) -> None:
     that serves the intent sitting circuit-open (find_items raises only on a
     total refusal, bug 130). /search already answers 503 + providers_skipped
     on a cooldown (bug 164); /items and /marketplace used to return 200 + []
-    and hide it -- the HTTP twin of bug 182. A genuine empty (nobody cooling)
-    stays a 200 with an empty list.
+    and hide it -- the HTTP twin of bug 182. A genuine empty (nobody cooling,
+    or healthy shopping discovery engines still available) stays 200.
     """
-    cooling = getattr(eng.router, "_cooling", lambda _i: {})(intent)
-    if cooling:
-        raise HTTPException(503, {"error": "all providers cooling down",
-                                  "providers_cooling": cooling})
+    fn = getattr(eng.router, "_cooling", None)
+    if fn is None:
+        return
+    cooling = fn(intent)
+    if not cooling:
+        return
+    # On a real bound Router._cooling, one cooling generalist (e.g. duckduckgo)
+    # should not 503 /items while sibling discovery engines (yahoo, bing) and
+    # marketplace itself are healthy and answered.
+    if hasattr(fn, "__self__") and intent == "shopping":
+        reg = getattr(eng.router, "registry", None)
+        s = getattr(eng, "s", None)
+        if reg is not None and s is not None and "marketplace" not in cooling:
+            discovery = [
+                p for p in reg.all()
+                if p.name != "marketplace" and p.configured(s) and p.supports("shopping")
+            ]
+            if any(p.name not in cooling for p in discovery):
+                return
+    raise HTTPException(503, {"error": "all providers cooling down",
+                              "providers_cooling": cooling})
 
 
 @app.get("/items")

@@ -59,29 +59,180 @@ _LEAN_GONE = re.compile(r"http_(?:404|410)'\]")
 
 def _relevance_gate(q: Query, res: RouteResult, floor: float) -> RouteResult:
     """relevance_gate: drop docs whose title, snippet and url carry under
-    ``floor`` of the query's distinctive terms. When the only engines left
-    answering are brushing the client off or answering a different question
-    (Wikipedia's "List of Ford factories" for a used-car query), an honest
-    empty beats a confident page of junk. Queries with fewer than 3
-    distinctive terms are left alone: coverage is too coarse there."""
+    ``floor`` of the query's distinctive terms. Uses diacritic folding and
+    compact model-code matching so ``wh-1000xm5`` matches ``WH1000XM5`` and
+    ``Müller`` matches ``Mueller``. Queries with fewer than 3 distinctive terms
+    are left alone."""
     import dataclasses
 
-    from .providers.engines import query_terms
+    from .fuse import _fold_ascii
+    from .providers.engines import _compact_code, query_terms
 
-    terms = query_terms(q.text)
+    terms = [_fold_ascii(t) for t in query_terms(q.text)]
     if len(terms) < 3:
         return res
+    term_specs = [
+        (
+            t,
+            _compact_code(t),
+            re.compile(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])") if len(t) <= 3 else None,
+        )
+        for t in terms
+    ]
     keep: list[Doc] = []
     dropped: dict[str, int] = {}
     for d in res.docs:
-        hay = f"{d.title} {d.snippet} {d.url}".lower()
-        if sum(t in hay for t in terms) / len(terms) >= floor:
+        hay = _fold_ascii(f"{d.title} {d.snippet} {d.url}")
+        hay_compact = _compact_code(hay)
+        matched = 0
+        for t, tc, rx in term_specs:
+            if rx is not None:
+                if rx.search(hay):
+                    matched += 1
+            elif t in hay or (tc and tc in hay_compact):
+                matched += 1
+        if matched / len(terms) >= floor:
             keep.append(d)
         else:
             dropped[d.source] = dropped.get(d.source, 0) + 1
     if not dropped:
         return res
     return dataclasses.replace(res, docs=keep, off_topic=dropped)
+
+
+_INTENT_CODE_RE = re.compile(
+    r"(?i)\b(?:traceback|exception|error:|typeerror|valueerror|keyerror|segfault|"
+    r"npm|pypi|pip install|cargo|docker|kubernetes|kubectl|sql|postgres|sqlite|"
+    r"asyncio|python|rust|typescript|javascript|golang|react|nextjs|github|stackoverflow)\b"
+)
+_INTENT_ACADEMIC_RE = re.compile(
+    r"(?i)\b(?:arxiv|doi:|10\.\d{4,9}/|meta-analysis|systematic review|preprint|"
+    r"peer[- ]reviewed|paper on|research paper|citation|theorem|clinical trial)\b"
+)
+_INTENT_NEWS_RE = re.compile(
+    r"(?i)\b(?:breaking news|latest news|announced today|this week|just released|"
+    r"headlines|press release|earnings report)\b"
+)
+_INTENT_SHOP_RE = re.compile(
+    r"(?i)\b(?:for sale|where to buy|buy online|best price|lowest price|cheapest|"
+    r"in stock|price check|deals on)\b"
+)
+_INTENT_VIDEO_RE = re.compile(r"(?i)\b(?:youtube|watch video|video tutorial|livestream)\b")
+_INTENT_FORUM_RE = re.compile(r"(?i)\b(?:reddit|hacker news|worth buying|opinions on|real world experience)\b")
+
+_CONVO_FILLER = frozenset({
+    "what", "is", "are", "was", "were", "the", "a", "an", "how", "do", "does",
+    "did", "can", "could", "should", "would", "why", "when", "where", "who",
+    "please", "tell", "me", "about", "explain", "find", "show", "give", "want",
+    "need", "looking", "for", "that", "this", "these", "those", "with", "from",
+    "into", "my", "your", "our", "their", "really", "actually", "basically",
+    "currently", "right", "now", "best", "way", "to", "of", "in", "on", "at",
+})
+
+
+def classify_intent(text: str) -> str:
+    """Zero-LLM intent classifier (~0.1 ms) for ``intent='auto'``."""
+    t = (text or "").strip()
+    if not t:
+        return "web"
+    if _INTENT_ACADEMIC_RE.search(t):
+        return "academic"
+    if _INTENT_VIDEO_RE.search(t):
+        return "video"
+    if _INTENT_SHOP_RE.search(t):
+        return "shopping"
+    if _INTENT_CODE_RE.search(t):
+        return "code"
+    if _INTENT_NEWS_RE.search(t):
+        return "news"
+    if _INTENT_FORUM_RE.search(t):
+        return "forum"
+    return "web"
+
+
+def distill_keywords(text: str, max_words: int = 6) -> str:
+    """Distill a long conversational prompt into concise search keywords."""
+    toks = re.findall(r"[A-Za-z0-9][A-Za-z0-9._\-/+]*", text or "")
+    kept: list[str] = []
+    seen: set[str] = set()
+    for tok in toks:
+        low = tok.lower().strip(".,;:!?")
+        if not low or low in _CONVO_FILLER or low in seen:
+            continue
+        seen.add(low)
+        kept.append(tok.strip(".,;:!?"))
+        if len(kept) >= max_words:
+            break
+    return " ".join(kept)
+
+
+_VS_RE = re.compile(
+    r"^\s*(?P<a>[^?!.,;]{2,60}?)\s+(?:vs\.?|versus)\s+(?P<b>[^?!.,;]{2,80}?)\s*$",
+    re.I,
+)
+_COMPARE_RE = re.compile(
+    r"^\s*(?:compare|comparison\s+of|differences?\s+between)\s+"
+    r"(?P<a>[^?!.,;]{2,50}?)\s+(?:and|vs\.?|versus)\s+(?P<b>[^?!.,;]{2,60}?)\s*$",
+    re.I,
+)
+_ASPECT_WORDS = frozenset({
+    "benchmark", "benchmarks", "latency", "performance", "review", "reviews",
+    "comparison", "compare", "price", "pricing", "cost", "battery", "specs",
+    "anc", "comfort", "camera", "speed", "throughput", "memory", "pros", "cons",
+    "architecture", "security", "features", "guide", "2024", "2025", "2026", "2027",
+})
+
+
+def decompose_query(text: str) -> list[str]:
+    """Decompose comparative queries (``X vs Y [aspect]``, ``compare X and Y``)
+    into focused entity sub-queries so both sides get balanced retrieval."""
+    raw = " ".join((text or "").strip().split())
+    if not raw or len(raw) > 160 or '"' in raw:
+        return []
+    m = _COMPARE_RE.match(raw) or _VS_RE.match(raw)
+    if not m:
+        return []
+    a = m.group("a").strip(" :-–—")
+    b_raw = m.group("b").strip(" :-–—")
+    if not a or not b_raw or a.lower() == b_raw.lower():
+        return []
+    # Split trailing shared aspect words from the right-hand entity (e.g.
+    # "Redis vs Valkey latency benchmark 2026" -> b="Valkey", aspect="latency benchmark 2026").
+    b_toks = b_raw.split()
+    a_words = len(a.split())
+    split_at = len(b_toks)
+    for idx in range(max(1, min(a_words, len(b_toks))), len(b_toks)):
+        if b_toks[idx].lower() in _ASPECT_WORDS:
+            split_at = idx
+            break
+    b = " ".join(b_toks[:split_at]).strip()
+    aspect = " ".join(b_toks[split_at:]).strip()
+    if not b or a.lower() == b.lower():
+        return []
+    # Avoid decomposing trivial idioms like "buy vs build" where each side is 1 generic verb
+    if len(a) < 3 or len(b) < 3:
+        return []
+    q1 = f"{a} {aspect}".strip() if aspect else a
+    q2 = f"{b} {aspect}".strip() if aspect else b
+    if q1.lower() == raw.lower() or q2.lower() == raw.lower():
+        return []
+    return [q1, q2]
+
+
+def relax_query(text: str) -> str:
+    """Relax an over-constrained query (strip exact quotes or drop filler words)."""
+    raw = " ".join((text or "").strip().split())
+    if not raw:
+        return ""
+    if '"' in raw:
+        unquoted = " ".join(raw.replace('"', " ").split())
+        if unquoted and unquoted.lower() != raw.lower():
+            return unquoted
+    if len(raw.split()) >= 5:
+        distilled = distill_keywords(raw, max_words=5)
+        if distilled and distilled.lower() != raw.lower():
+            return distilled
+    return ""
 
 
 def _locale_fields(locale: str) -> dict:
@@ -351,6 +502,10 @@ class Engine:
         from .login import install as _install_login
 
         self.logins = _install_login(self)
+        #: Item-level TTL/SWR cache + singleflight for Engine.find_items().
+        self._icache: OrderedDict[tuple, tuple[float, list[Item]]] = OrderedDict()
+        self._iinflight: dict[tuple, asyncio.Future] = {}
+        self._irefreshing: set[tuple] = set()
 
     # ── fast paths ───────────────────────────────────────────────────────────
 
@@ -378,6 +533,9 @@ class Engine:
         text, domains, exclude_domains = _extract_operators(
             text, domains, exclude_domains
         )
+        s = getattr(self, "s", None)
+        if intent == "auto" or (intent == "web" and getattr(s, "auto_intent", False)):
+            intent = classify_intent(text)
         effective_locale = locale or _infer_locale(text, domains)
         q = Query(
             text=text,
@@ -393,12 +551,121 @@ class Engine:
             # downloads: on a slow link they would share its bandwidth.
             for t in list(getattr(self, "_pf_tasks", ())):
                 t.cancel()
-        res = await self.router.search(q, allow_expensive=allow_expensive, fresh=fresh)
+        sub_qs = (
+            decompose_query(text)
+            if (s is not None and getattr(s, "query_decompose", True) and intent in ("web", "code", "academic", "forum", "news"))
+            else []
+        )
+        if sub_qs:
+            # Fan out original comparative query + focused entity sub-queries in
+            # parallel so both sides of "X vs Y" get balanced coverage at the
+            # same wall-clock latency, then fuse via RRF + BM25F.
+            sub_k = max(4, min(k, 6))
+            coros = [self.router.search(q, allow_expensive=allow_expensive, fresh=fresh)] + [
+                self.router.search(
+                    q.model_copy(update={"text": sq, "k": sub_k}),
+                    allow_expensive=allow_expensive,
+                    fresh=fresh,
+                )
+                for sq in sub_qs
+            ]
+            gathered = await asyncio.gather(*coros, return_exceptions=True)
+            if isinstance(gathered[0], BaseException):
+                raise gathered[0]
+            res = gathered[0]
+            extra_lists: dict[str, list[Doc]] = {"_primary": list(res.docs)}
+            for idx_sq, sub_res in enumerate(gathered[1:], 1):
+                if isinstance(sub_res, BaseException) or not getattr(sub_res, "docs", None):
+                    continue
+                extra_lists[f"_sub{idx_sq}"] = list(sub_res.docs)
+                for u in sub_res.used:
+                    if u not in res.used:
+                        res.used.append(u)
+            if len(extra_lists) > 1:
+                from .fuse import fuse as _fuse
+
+                max_dom = 0 if q.domains else int(getattr(s, "max_per_domain", 3) or 0)
+                res.docs = _fuse(
+                    extra_lists,
+                    limit=k,
+                    query=text if getattr(s, "hybrid_rerank", True) else "",
+                    max_per_domain=max_dom,
+                )
+        else:
+            res = await self.router.search(q, allow_expensive=allow_expensive, fresh=fresh)
+        # Low-recall query relaxation: if a long natural-language query (>=10 words)
+        # or an over-constrained quoted/5+-word query returned thin results (<3 docs),
+        # run one distilled/unquoted fallback pass and merge unique docs.
+        if (
+            len(res.docs) < 3
+            and getattr(s, "query_distill_fallback", True)
+        ):
+            relaxed = distill_keywords(text) if len(text.split()) >= 10 else relax_query(text)
+            if relaxed and relaxed.lower() != text.lower():
+                try:
+                    q2 = q.model_copy(update={"text": relaxed})
+                    res2 = await self.router.search(q2, allow_expensive=allow_expensive, fresh=fresh)
+                    if res2.docs:
+                        seen_u = {d.url for d in res.docs}
+                        merged_docs = list(res.docs) + [d for d in res2.docs if d.url not in seen_u]
+                        res.docs = merged_docs[:k]
+                        for u in res2.used:
+                            if u not in res.used:
+                                res.used.append(u)
+                except Exception:  # noqa: BLE001
+                    pass
         gate = float(getattr(getattr(self, "s", None), "relevance_gate", 0) or 0)
         if gate > 0:
             res = _relevance_gate(q, res, gate)
         self._prefetch(res)
         self._preconnect(res)
+        return res
+
+    async def search_and_read(
+        self,
+        text: str,
+        *,
+        intent: str = "auto",
+        k: int = 8,
+        read_top_k: int = 3,
+        max_passage_chars: int = 1500,
+        domains: list[str] | None = None,
+        exclude_domains: list[str] | None = None,
+        freshness: str = "all",
+        allow_expensive: bool = False,
+        fresh: bool = False,
+        locale: str = "",
+    ) -> RouteResult:
+        """One-shot search + parallel read + BM25 query-focused passage extraction.
+
+        Returns a :class:`RouteResult` where the top ``read_top_k`` documents
+        already carry compact, query-focused passages in ``doc.text``, saving
+        multiple sequential LLM tool turns and 5-15x input tokens.
+        """
+        from .extract import extract_passages
+
+        res = await self.search(
+            text,
+            intent=intent,
+            k=k,
+            domains=domains,
+            exclude_domains=exclude_domains,
+            freshness=freshness,
+            allow_expensive=allow_expensive,
+            fresh=fresh,
+            locale=locale,
+        )
+        n_read = max(0, min(int(read_top_k), len(res.docs), 8))
+        if n_read <= 0:
+            return res
+        targets = res.docs[:n_read]
+        fetched = await self.read_many([d.url for d in targets])
+        for doc, got in zip(targets, fetched):
+            if isinstance(got, BaseException) or not getattr(got, "text", ""):
+                continue
+            doc.text = extract_passages(got.text, text, max_chars=max_passage_chars)
+            doc.fetched_via = got.fetched_via
+            doc.meta["passages"] = True
         return res
 
     def _preconnect(self, res: RouteResult) -> None:
@@ -542,20 +809,115 @@ class Engine:
 
     async def find_items(
         self, text: str, *, domains: list[str] | None = None, k: int = 10,
-        use_browser: bool = False, locale: str = "",
+        use_browser: bool = False, locale: str = "", fresh: bool = False,
     ) -> list[Item]:
         """Normalized, deduplicated marketplace listings for a product query.
 
+        Uses item-level TTL/SWR caching and singleflight coalescing so
+        concurrent or repeated lookups return in <1 ms instead of re-scraping.
         Falls back to the browser-backed extractor only when the cheap path
         finds nothing, so the common case never pays for Chromium.
         """
-        from .fuse import merge_items
+        from .net.ladder import _FETCH_SESSION
 
-        # Inline site:/-site: are honored on this entry point too (bug 133):
-        # "sony wh-1000xm5 site:bestbuy.com" used to search the operator as
-        # words and leave the domain scope empty.
+        s = getattr(self, "s", None)
+        icache = self.__dict__.setdefault("_icache", OrderedDict())
+        iinflight = self.__dict__.setdefault("_iinflight", {})
+        irefreshing = self.__dict__.setdefault("_irefreshing", set())
         text, domains, _exc = _extract_operators(text, domains, None)
         effective_locale = locale or _infer_locale(text, domains)
+        ttl = float(getattr(s, "items_cache_ttl_s", 300.0) or 0.0) if s is not None else 0.0
+        swr = float(getattr(s, "items_cache_swr_s", 600.0) or 0.0) if s is not None else 0.0
+        sf_on = bool(getattr(s, "singleflight", True)) if s is not None else False
+        norm_text = " ".join(_without_locale_cues(text, effective_locale).lower().split())
+        ikey = (
+            norm_text,
+            tuple(sorted(d.lower() for d in (domains or ()))),
+            effective_locale.lower(),
+            bool(use_browser),
+            _FETCH_SESSION.get(),
+        )
+        if not fresh and ttl > 0:
+            hit = icache.get(ikey)
+            now = time.monotonic()
+            if hit is not None:
+                exp, cached_items = hit
+                if exp > now:
+                    icache.move_to_end(ikey)
+                    return [it.model_copy(update={"price": it.price.model_copy(), "meta": dict(it.meta)}) for it in cached_items[:k]]
+                if swr > 0 and exp + swr > now:
+                    icache.move_to_end(ikey)
+                    if ikey not in irefreshing:
+                        irefreshing.add(ikey)
+
+                        async def _bg_refresh() -> None:
+                            try:
+                                refreshed = await self._find_items_uncached(
+                                    text, domains=domains, k=max(k, len(cached_items)),
+                                    use_browser=use_browser, effective_locale=effective_locale,
+                                )
+                                if refreshed:
+                                    self._icache_put(ikey, refreshed, ttl)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            finally:
+                                irefreshing.discard(ikey)
+
+                        t = asyncio.ensure_future(_bg_refresh())
+                        self.router._background.add(t)
+                        t.add_done_callback(self.router._background.discard)
+                    return [it.model_copy(update={"price": it.price.model_copy(), "meta": dict(it.meta)}) for it in cached_items[:k]]
+
+        if not fresh and sf_on:
+            while (fut := iinflight.get(ikey)) is not None:
+                await asyncio.wait({fut})
+                if not fut.cancelled():
+                    return [it.model_copy(update={"price": it.price.model_copy(), "meta": dict(it.meta)}) for it in fut.result()[:k]]
+            fut = asyncio.get_running_loop().create_future()
+            iinflight[ikey] = fut
+        else:
+            fut = None
+
+        try:
+            out = await self._find_items_uncached(
+                text, domains=domains, k=k, use_browser=use_browser,
+                effective_locale=effective_locale,
+            )
+        except asyncio.CancelledError:
+            if fut is not None:
+                fut.cancel()
+            raise
+        except BaseException as exc:
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
+                fut.exception()
+            raise
+        finally:
+            if fut is not None:
+                iinflight.pop(ikey, None)
+
+        if fut is not None and not fut.done():
+            fut.set_result(out)
+        if ttl > 0 and out:
+            self._icache_put(ikey, out, ttl)
+        return out
+
+    def _icache_put(self, key: tuple, items: list[Item], ttl: float) -> None:
+        icache = self.__dict__.setdefault("_icache", OrderedDict())
+        icache[key] = (
+            time.monotonic() + ttl,
+            [it.model_copy(update={"price": it.price.model_copy(), "meta": dict(it.meta)}) for it in items],
+        )
+        icache.move_to_end(key)
+        while len(icache) > 128:
+            icache.popitem(last=False)
+
+    async def _find_items_uncached(
+        self, text: str, *, domains: list[str] | None, k: int,
+        use_browser: bool, effective_locale: str,
+    ) -> list[Item]:
+        from .fuse import merge_items
+
         q = Query(
             text=_without_locale_cues(text, effective_locale),
             intent="shopping",
@@ -688,24 +1050,59 @@ class Engine:
 
     async def _read_walled(self, url: str) -> Doc:
         ttl = float(getattr(getattr(self, "s", None), "blocked_read_memo_s", 0) or 0)
-        if ttl <= 0:
-            return await self._read_swr(url)
-        # blocked_read_memo_s: a read walled at every tier it could climb
-        # fails the same way for a while -- a retry within the TTL gets that
-        # answer at once instead of climbing into the same wall again.
         from .errors import Blocked
 
-        memo = self.__dict__.setdefault("_walled", {})
-        hit = memo.get(url)
-        if hit is not None and hit[0] > time.monotonic():
-            raise hit[1]
+        memo = self.__dict__.setdefault("_walled", {}) if ttl > 0 else None
+        if memo is not None:
+            hit = memo.get(url)
+            if hit is not None and hit[0] > time.monotonic():
+                raise hit[1]
         try:
             return await self._read_swr(url)
         except Blocked as exc:
-            if len(memo) > 4096:
-                memo.clear()
-            memo[url] = (time.monotonic() + ttl, exc)
+            if getattr(getattr(self, "s", None), "archive_fallback", False):
+                archived = await self._archive_read(url)
+                if archived is not None:
+                    return archived
+            if memo is not None:
+                if len(memo) > 4096:
+                    memo.clear()
+                memo[url] = (time.monotonic() + ttl, exc)
             raise
+
+    async def _archive_read(self, url: str) -> Doc | None:
+        """Zero-block archival fallback (Wayback Machine Availability API):
+        when a target origin walls our egress at every tier, serve its most
+        recent public 200 snapshot instead of failing the read."""
+        import urllib.parse
+
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return None
+        if parts.hostname in ("127.0.0.1", "localhost", "::1") or parts.hostname.endswith(".local"):
+            return None
+        api = f"https://archive.org/wayback/available?url={urllib.parse.quote(url, safe='')}"
+        try:
+            meta_res = await self.ladder.fetch(api, max_tier=0)
+            data = json.loads(meta_res.body or "{}")
+            snap = ((data.get("archived_snapshots") or {}).get("closest") or {})
+            snap_url = snap.get("url") or ""
+            if not snap.get("available") or not snap_url.startswith("http"):
+                return None
+            if snap_url.startswith("http://"):
+                snap_url = "https://" + snap_url[7:]
+            page_res = await self.ladder.fetch(snap_url, max_tier=1)
+            if not (page_res.body or "").strip():
+                return None
+            doc = await self._extract(url, page_res.body)
+            if len((doc.text or "").strip()) < 100:
+                return None
+            doc.fetched_via = "wayback"
+            doc.meta["archive_url"] = snap_url
+            doc.meta["archive_timestamp"] = str(snap.get("timestamp") or "")
+            return doc
+        except Exception:  # noqa: BLE001
+            return None
 
     async def _read_swr(self, url: str) -> Doc:
         swr = float(getattr(getattr(self, "s", None), "page_swr_s", 0) or 0)
@@ -1296,14 +1693,18 @@ class Engine:
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
-    #: Hosts the keyless search providers query, warmed by :meth:`warmup`.
-    WARM_ORIGINS = (
-        "https://html.duckduckgo.com", "https://lite.duckduckgo.com",
-        "https://www.bing.com", "https://en.wikipedia.org",
-        "https://hn.algolia.com", "https://api.github.com",
-        "https://api.stackexchange.com", "https://api.openalex.org",
-        "https://api.crossref.org", "https://export.arxiv.org",
-    )
+    def warm_origins(self) -> list[str]:
+        """Origin URLs derived dynamically from configured providers in Registry."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for p in self.registry.all():
+            if not p.configured(self.s):
+                continue
+            for origin in p.warm_origins():
+                if origin and origin not in seen:
+                    seen.add(origin)
+                    out.append(origin)
+        return out
 
     async def warmup(self) -> None:
         """Warm the ladder for the providers' hosts (see Ladder.warm) and
@@ -1312,7 +1713,7 @@ class Engine:
         from .extract import _trafilatura
 
         await asyncio.gather(
-            self.ladder.warm(list(self.WARM_ORIGINS)),
+            self.ladder.warm(self.warm_origins()),
             asyncio.to_thread(_trafilatura),
             return_exceptions=True,
         )
@@ -1560,8 +1961,18 @@ class Engine:
         return self.flows.rename(name, new_name)
 
     def stats(self) -> dict:
+        from . import _fastjson
+        from .providers.sitediscovery import _MANIFEST_CACHE
+
+        lad_stats = self.ladder.stats()
+        lad_stats["accelerators"] = {
+            "orjson": _fastjson.HAS_ORJSON,
+            "hot_cache_entries": len(getattr(self.ladder.cache, "_hot", ())),
+            "item_cache_entries": len(getattr(self, "_icache", ())),
+            "manifest_cache_entries": len(_MANIFEST_CACHE),
+        }
         return {
-            "ladder": self.ladder.stats(),
+            "ladder": lad_stats,
             "providers": self.router.health_report(),
         }
 

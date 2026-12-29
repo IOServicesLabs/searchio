@@ -120,6 +120,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SEARCHIO_SIDECAR_ENGINE=1 \
     SEARCHIO_SIDECAR_AUTOSTART=1 \
     SEARCHIO_ENGINE_BIN=/usr/local/bin/se-serve \
+    # Production throughput optimizations (pooled Rust BoringSSL Tier-1,
+    # endpoint learning, lean API payloads, and clearance-aware tiering).
+    SEARCHIO_TIER1_VIA_ENGINE=1 \
+    SEARCHIO_CACHE_WRITE_BEHIND=1 \
+    SEARCHIO_ENDPOINT_LEARNING=1 \
+    SEARCHIO_LEAN_API_FIELDS=1 \
+    SEARCHIO_LEAN_SKIP_CROSSREF=1 \
+    SEARCHIO_CLEARANCE_START_TIER=1 \
+    SEARCHIO_CLEARANCE_SKIP_TIER0=1 \
+    SEARCHIO_ITEMS_SNIPPET_FALLBACK=1 \
+    SEARCHIO_BACKUP_PROVIDER_MS=450 \
+    SEARCHIO_HALFOPEN_SINGLE=1 \
+    SEARCHIO_ROBOTS_SKIP_APIS=1 \
     # The browser sidecar script (challenge tier, warm pool, forms). Strict
     # builds verify both required files below; browserless builds are explicit.
     SEARCHIO_SIDECAR_SCRIPT=/opt/swarm-sidecar/browser_sidecar.py \
@@ -155,7 +168,7 @@ RUN if [ "${REQUIRE_BROWSER_SIDECAR}" = "1" ]; then \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN pip install --no-cache-dir '.[mcp]' patchright \
+RUN pip install --no-cache-dir '.[mcp,fast]' patchright \
  && patchright install --with-deps chromium
 
 # Clearance bank + tenant sessions live under ~/.searchio; mount a volume to

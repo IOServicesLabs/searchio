@@ -18,11 +18,19 @@ import hashlib
 import json
 import logging
 import sqlite3
+from collections import OrderedDict
 
+from .. import _fastjson as _fjson
 from ._sqlite import connect_locked
 import time
 from pathlib import Path
 from typing import Any
+
+#: Bumped whenever blocks.classify() gains a new wall signature that should
+#: invalidate older cached rows on persistent volumes. Rows stamped with the
+#: current version skip re-running blocks.classify() on every Cache.get().
+CLASSIFIER_VERSION = 1
+_HOT_MAX = 128
 
 #: cache_compress: payloads at least this long are stored zstd-compressed,
 #: as a BLOB with this magic in front (SQLite columns are dynamically typed;
@@ -39,7 +47,8 @@ CREATE TABLE IF NOT EXISTS entries (
     payload    TEXT NOT NULL,
     tier       INTEGER NOT NULL DEFAULT 0,
     created    REAL NOT NULL,
-    size_bytes INTEGER NOT NULL DEFAULT 0
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    cver       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_created ON entries(created);
 """
@@ -92,15 +101,19 @@ class Cache:
 
     def __init__(self, path: Path, ttl_s: int = 3600, enabled: bool = True,
                  *, compress: bool = False, purge_on_open: bool = False,
-                 max_mb: int = 0) -> None:
+                 max_mb: int = 0, backend: Any = None) -> None:
         self.ttl_s = ttl_s
         self.enabled = enabled
         self.path = path
         self.compress = compress
+        self._backend = backend
         #: > 0: past this many MiB of payload, the oldest rows are evicted.
         self.max_bytes = max(0, int(max_mb)) * 1024 * 1024
         self._puts = 0
         self._pending: dict[str, tuple[Any, float]] = {}
+        #: Bounded in-memory LRU for hot entries: avoids SQLite lock, zstd
+        #: decompress, json.loads, and classify() on repeat hits.
+        self._hot: OrderedDict[str, tuple[Any, float]] = OrderedDict()
         self._zc = self._zd = None
         if compress:
             try:
@@ -117,15 +130,19 @@ class Cache:
         #: concurrent CLI run raised out of put() AFTER a successful fetch).
         self.errors = 0
         self.last_error = ""
-        if enabled:
+        if enabled and backend is None:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 db = connect_locked(str(path))  # serialized across threads (bug 154)
                 db.executescript(_SCHEMA)
-                try:
-                    db.execute("ALTER TABLE entries ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0")
-                except sqlite3.OperationalError:
-                    pass  # column already exists
+                for col_ddl in (
+                    "ALTER TABLE entries ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE entries ADD COLUMN cver INTEGER NOT NULL DEFAULT 0",
+                ):
+                    try:
+                        db.execute(col_ddl)
+                    except sqlite3.OperationalError:
+                        pass  # column already exists
                 # WAL keeps a reader (the server) from blocking a writer (a
                 # CLI run) against the same file.
                 db.execute("PRAGMA journal_mode=WAL")
@@ -144,10 +161,23 @@ class Cache:
         if self.errors == 1:
             log.warning("cache %s: %s (%s)", self.path, self.last_error, what)
 
+    def _hot_put(self, k: str, value: Any, created: float) -> None:
+        self._hot[k] = (value, created)
+        self._hot.move_to_end(k)
+        while len(self._hot) > _HOT_MAX:
+            self._hot.popitem(last=False)
+
     def delete(self, url: str, variant: str = "") -> None:
-        """Remove a poisoned entry from both write-behind memory and SQLite."""
+        """Remove a poisoned entry from hot memory, write-behind memory, and storage."""
         k = _key(url, variant)
         self._pending.pop(k, None)
+        self._hot.pop(k, None)
+        if self._backend is not None:
+            try:
+                self._backend.kv_delete("cache", k)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc, "backend delete skipped")
+            return
         if not self._db:
             return
         try:
@@ -162,53 +192,126 @@ class Cache:
         res = self.get_with_age(url, variant=variant, max_age=self.ttl_s + max(stale_for, 0.0))
         return res[0] if res is not None else None
 
-    def stage_pending(self, url: str, value: Any, variant: str = "") -> None:
+    def stage_pending(
+        self, url: str, value: Any, variant: str = "", *, verified_clean: bool = False
+    ) -> None:
         """Record a write-behind entry in memory before the worker thread
         commits it so immediate read-your-own-writes lookups never miss."""
-        if _is_wall(value):
+        if not verified_clean and _is_wall(value):
             self.delete(url, variant)
             return
         k = _key(url, variant)
+        now = time.time()
         if len(self._pending) >= 256 and k not in self._pending:
             self._pending.pop(next(iter(self._pending)))
-        self._pending[k] = (value, time.time())
+        self._pending[k] = (value, now)
+        self._hot_put(k, value, now)
 
     def get_with_age(self, url: str, variant: str = "", *, max_age: float | None = None) -> tuple[Any, float] | None:
         """Single-query lookup returning ``(value, age_s)`` or None, avoiding
         repeat SQLite reads for fresh / SWR / revalidate checks on one fetch."""
+        if not self.enabled:
+            return None
         k = _key(url, variant)
         pend = self._pending.get(k)
         if pend is not None:
             val, created = pend
             age = max(0.0, time.time() - created)
             if max_age is None or age <= max_age:
-                if _is_wall(val):
+                return val, age
+        if self._backend is not None:
+            hot = self._hot.get(k)
+            if hot is not None:
+                val, created = hot
+                age = max(0.0, time.time() - created)
+                if max_age is None or age <= max_age:
+                    self._hot.move_to_end(k)
+                    return val, age
+                self._hot.pop(k, None)
+            try:
+                raw = self._backend.kv_get("cache", k)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc, "backend read served as a miss")
+                return None
+            if raw is None:
+                return None
+            try:
+                env = _fjson.loads(self._decode_raw(raw))
+                created = float(env.get("created", 0.0))
+                age = max(0.0, time.time() - created)
+                if max_age is not None and age > max_age:
+                    return None
+                val = env.get("value")
+                cver = int(env.get("cver", 0) or 0)
+                if cver < CLASSIFIER_VERSION and _is_wall(val):
                     self.delete(url, variant)
                     return None
+                self._hot_put(k, val, created)
                 return val, age
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
         if not self._db:
             return None
+        # Validate row presence & authoritative timestamp via an indexed
+        # metadata-only probe before serving the hot deserialized object:
+        # skips multi-MB payload reads, zstd decompress, JSON parse, and wall
+        # reclassification on hits while staying 100% consistent with external
+        # writes, evictions, and SQLite errors.
+        try:
+            meta = self._db.execute(
+                "SELECT created, cver FROM entries WHERE key = ?", (k,)
+            ).fetchone()
+        except sqlite3.Error as exc:
+            self._hot.pop(k, None)
+            self._fail(exc, "read served as a miss")
+            return None
+        if not meta:
+            self._hot.pop(k, None)
+            return None
+        created, cver = meta
+        age = max(0.0, time.time() - created)
+        if max_age is not None and age > max_age:
+            return None
+        hot = self._hot.get(k)
+        if hot is not None and hot[1] == created:
+            self._hot.move_to_end(k)
+            return hot[0], age
         try:
             row = self._db.execute(
-                "SELECT payload, created FROM entries WHERE key = ?", (k,)
+                "SELECT payload FROM entries WHERE key = ?", (k,)
             ).fetchone()
         except sqlite3.Error as exc:
             self._fail(exc, "read served as a miss")
             return None
         if not row:
             return None
-        payload, created = row
-        age = max(0.0, time.time() - created)
-        if max_age is not None and age > max_age:
-            return None
+        payload = row[0]
         try:
-            value = json.loads(self._decode(payload))
-            if _is_wall(value):
+            value = _fjson.loads(self._decode_raw(payload))
+            if int(cver or 0) < CLASSIFIER_VERSION and _is_wall(value):
                 self.delete(url, variant)
                 return None
+            self._hot_put(k, value, created)
             return value, age
         except (json.JSONDecodeError, TypeError, ValueError):
             return None
+
+    def _decode_raw(self, payload: Any) -> bytes | str:
+        """Return raw UTF-8 bytes or str for zero-copy ``orjson.loads``."""
+        if isinstance(payload, (bytes, memoryview)):
+            raw = bytes(payload)
+            if raw.startswith(_ZMAGIC):
+                zd = self._zd
+                if zd is None:
+                    import zstandard
+
+                    zd = self._zd = zstandard.ZstdDecompressor()
+                try:
+                    return zd.decompress(raw[len(_ZMAGIC):])
+                except Exception as exc:  # noqa: BLE001 -- a rotten row is a miss
+                    raise ValueError(str(exc)) from exc
+            return raw
+        return payload
 
     def _decode(self, payload: Any) -> str:
         """A row's JSON text: plain TEXT, or a zstd BLOB behind _ZMAGIC.
@@ -228,10 +331,10 @@ class Cache:
             return raw.decode("utf-8", errors="replace")
         return payload
 
-    def _encode(self, text: str) -> Any:
-        if self.compress and self._zc is not None and len(text) >= _ZMIN:
-            return _ZMAGIC + self._zc.compress(text.encode("utf-8"))
-        return text
+    def _encode_bytes(self, raw: bytes) -> Any:
+        if self.compress and self._zc is not None and len(raw) >= _ZMIN:
+            return _ZMAGIC + self._zc.compress(raw)
+        return raw.decode("utf-8")
 
     def _evict(self) -> int:
         """Drop oldest rows until the payload total is under the cap."""
@@ -257,6 +360,8 @@ class Cache:
                 to_drop.append(key)
                 total -= int(size or 0)
             if to_drop:
+                for dk in to_drop:
+                    self._hot.pop(dk, None)
                 with self._db.transaction():
                     for i in range(0, len(to_drop), 100):
                         chunk = to_drop[i:i + 100]
@@ -267,22 +372,44 @@ class Cache:
             self._fail(exc, "evict skipped")
             return 0
 
-    def put(self, url: str, value: Any, variant: str = "", tier: int = 0) -> None:
-        if _is_wall(value):
+    def put(
+        self, url: str, value: Any, variant: str = "", tier: int = 0,
+        *, verified_clean: bool = False,
+    ) -> None:
+        if not self.enabled:
+            return
+        if not verified_clean and _is_wall(value):
             self.delete(url, variant)
             return
         k = _key(url, variant)
+        now = time.time()
+        self._hot_put(k, value, now)
+        if self._backend is not None:
+            try:
+                raw_json = _fjson.dumps_bytes(
+                    {"value": value, "created": now, "tier": tier, "cver": CLASSIFIER_VERSION}
+                )
+                enc = self._encode_bytes(raw_json)
+                blob = enc if isinstance(enc, (bytes, bytearray)) else enc.encode("utf-8")
+                # Keep stale entries past TTL for SWR/revalidation windows
+                ttl = max(float(self.ttl_s) * 2.0, 3600.0) if self.ttl_s > 0 else None
+                self._backend.kv_set("cache", k, blob, ttl_s=ttl)
+                self._pending.pop(k, None)
+            except Exception as exc:  # noqa: BLE001
+                self._pending.pop(k, None)
+                self._fail(exc, "backend write dropped")
+            return
         if not self._db:
             self._pending.pop(k, None)
             return
         try:
-            encoded = self._encode(json.dumps(value, default=str))
+            encoded = self._encode_bytes(_fjson.dumps_bytes(value))
             sz = len(encoded) if isinstance(encoded, (bytes, bytearray, memoryview)) else len(encoded.encode("utf-8"))
             with self._db.transaction():
                 self._db.execute(
-                    "INSERT OR REPLACE INTO entries (key, url, payload, tier, created, size_bytes) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (k, url, encoded, tier, time.time(), sz),
+                    "INSERT OR REPLACE INTO entries (key, url, payload, tier, created, size_bytes, cver) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (k, url, encoded, tier, now, sz, CLASSIFIER_VERSION),
                 )
             self._pending.pop(k, None)
             self._puts += 1

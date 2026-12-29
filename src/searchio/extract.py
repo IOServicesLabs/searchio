@@ -26,9 +26,22 @@ import re
 import urllib.parse
 from typing import Any
 
+from . import _fastjson as _fjson
 from .models import Doc, Item, Price
 
 _WS = re.compile(r"\n{3,}")
+_PARA_SPLIT_RE = re.compile(r"\n{2,}")
+_ARTICLE_MAIN_RE = re.compile(r"<(?:article|main)\b", re.I)
+_LD_HINT_RE = re.compile(r"ld\+json", re.I)
+_TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_WS_INLINE_RE = re.compile(r"\s+")
+_AMOUNT_TRAIL_RE = re.compile(r"[.,][-\u2013\u2014]\s*$")
+_AMOUNT_SPLIT_RE = re.compile(r"[\u00a0\u202f '\u2019]+")
+_AMOUNT_LAST_RE = re.compile(r"(\d{3})(?:[.,](\d{1,4}))?")
+_NON_DIGITS_RE = re.compile(r"[^0-9]")
+_NON_ALNUM_RE = re.compile(r"[^0-9A-Za-z]")
+_WORD_ALNUM_RE = re.compile(r"[a-z0-9]+")
 
 
 #: memo_extract_import: False once the import has failed in this process.
@@ -44,11 +57,14 @@ def _strip_block_tags(html: str, open_re: re.Pattern[str], repl: str = "") -> st
     an opening tag (e.g. ``<script>``) is unclosed."""
     if "<" not in html:
         return html
+    first = open_re.search(html)
+    if first is None:
+        return html
     out: list[str] = []
     pos = 0
     low = html.lower()
     n = len(html)
-    for m in open_re.finditer(html):
+    for m in open_re.finditer(html, first.start()):
         start = m.start()
         if start < pos:
             continue
@@ -91,20 +107,104 @@ def _trafilatura():
     return trafilatura
 
 
+def _fast_article_markdown(html: str) -> str:
+    """Fast C-speed selectolax markdown extraction for clean semantic ``<article>``
+    or ``<main>`` documents (~1-3 ms vs 30-150 ms for trafilatura).
+
+    Supports headings, paragraphs, lists, fenced code blocks, blockquotes, and
+    compact pipe tables. Returns ``""`` whenever the page lacks a clean semantic
+    container or has too little prose, letting :func:`to_markdown` fall back to
+    trafilatura.
+    """
+    if not html or _ARTICLE_MAIN_RE.search(html) is None:
+        return ""
+    try:
+        from selectolax.parser import HTMLParser
+    except Exception:
+        return ""
+    try:
+        tree = HTMLParser(html)
+        root = tree.css_first("article") or tree.css_first("main")
+        if root is None:
+            return ""
+        for bad in root.css("script, style, nav, footer, aside, noscript, svg, form, iframe"):
+            bad.decompose()
+        blocks: list[str] = []
+        total_chars = 0
+        for node in root.css("h1, h2, h3, h4, p, li, pre, blockquote, table"):
+            tag = (node.tag or "").lower()
+            if tag == "table":
+                trows: list[str] = []
+                for tr in node.css("tr")[:60]:
+                    cells = [
+                        _WS_INLINE_RE.sub(" ", c.text(separator=" ")).strip().replace("|", "\\|")
+                        for c in tr.css("th, td")
+                    ]
+                    if any(cells):
+                        trows.append("| " + " | ".join(cells) + " |")
+                if len(trows) >= 2:
+                    cols = max(r.count("|") - 1 for r in trows)
+                    sep = "| " + " | ".join(["---"] * max(1, cols)) + " |"
+                    tbl_md = "\n".join([trows[0], sep, *trows[1:]])
+                    blocks.append(tbl_md)
+                    total_chars += len(tbl_md)
+                continue
+            # Avoid double-emitting <p>/<li> already captured inside a <table>
+            parent = node.parent
+            if parent is not None and (parent.tag or "").lower() in ("td", "th"):
+                continue
+            txt = _WS_INLINE_RE.sub(" ", node.text(separator=" ")).strip()
+            if not txt:
+                continue
+            if tag == "pre":
+                raw_code = node.text().strip()
+                if raw_code:
+                    blocks.append(f"```\n{raw_code}\n```")
+                    total_chars += len(raw_code)
+            elif tag in ("h1", "h2", "h3", "h4"):
+                level = int(tag[1])
+                blocks.append(f"{'#' * level} {txt}")
+                total_chars += len(txt)
+            elif tag == "li":
+                if len(txt) >= 12:
+                    blocks.append(f"- {txt}")
+                    total_chars += len(txt)
+            elif tag == "blockquote":
+                blocks.append(f"> {txt}")
+                total_chars += len(txt)
+            else:
+                blocks.append(txt)
+                total_chars += len(txt)
+        if total_chars < 240 or len(blocks) < 2:
+            return ""
+        # Require reasonable prose ratio vs raw root text so complex layouts
+        # that need trafilatura still fall back cleanly.
+        raw_root_len = len(_WS_INLINE_RE.sub(" ", root.text(separator=" ")).strip())
+        if raw_root_len > 0 and total_chars / raw_root_len < 0.55:
+            return ""
+        return _WS.sub("\n\n", "\n\n".join(blocks).strip())
+    except Exception:
+        return ""
+
+
 def to_markdown(html: str, url: str = "") -> str:
     """Extract the readable article body as markdown.
 
-    trafilatura when available -- it is the best-in-class boilerplate remover --
-    with a crude tag strip as a floor so this never returns nothing just because
-    an optional dependency is missing.
+    Uses a fast selectolax semantic-article pass when ``fast_markdown`` is on
+    and the page has a clean ``<article>``/``<main>`` container, falling back
+    to trafilatura (best-in-class boilerplate remover) and a crude tag strip.
     """
     try:
-        trafilatura = _trafilatura()
-        if trafilatura is None:
-            raise ImportError("trafilatura unavailable")
         from .config import get_settings
 
         s = get_settings()
+        if getattr(s, "fast_markdown", False) and len(html) >= 4096:
+            fast = _fast_article_markdown(html)
+            if fast:
+                return fast
+        trafilatura = _trafilatura()
+        if trafilatura is None:
+            raise ImportError("trafilatura unavailable")
         src = html
         if getattr(s, "extract_strip_scripts", False):
             # Inline scripts/styles are often most of a heavy page's bytes;
@@ -164,14 +264,12 @@ def title_of(html: str) -> str:
         # whole 1 MB body (~3 ms), falling back to the body when it is not there.
         end = _HEAD_END.search(html)
         if end is not None:
-            m = re.search(r"<title[^>]*>(.*?)</title>",
-                          _strip_block_tags(html[:end.start()], _TITLE_NOISE_OPEN), re.I | re.S)
+            m = _TITLE_TAG_RE.search(_strip_block_tags(html[:end.start()], _TITLE_NOISE_OPEN))
     if m is None:
-        m = re.search(r"<title[^>]*>(.*?)</title>",
-                      _strip_block_tags(html, _TITLE_NOISE_OPEN), re.I | re.S)
+        m = _TITLE_TAG_RE.search(_strip_block_tags(html, _TITLE_NOISE_OPEN))
     if not m:
         return ""
-    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(1))).strip()
+    text = _WS_INLINE_RE.sub(" ", _TAG_STRIP_RE.sub("", m.group(1))).strip()
     return html_mod.unescape(text)[:300]
 
 
@@ -219,6 +317,7 @@ def _sym_currency(sym: str) -> str:
     return _CUR_BY_SYM.get(sym.upper(), "USD")
 
 
+@functools.lru_cache(maxsize=2048)
 def _amount(num: str) -> float | None:
     """Decide the decimal separator, then parse (bug 55).
 
@@ -233,14 +332,14 @@ def _amount(num: str) -> float | None:
     read 15 and Magento's "1299.0000" read 12,990,000). Anything else --
     "12.3.4.5" (a version), "1,,,2" -- is not an amount at all.
     """
-    cleaned = re.sub(r"[.,][-\u2013\u2014]\s*$", "", num.strip())
-    parts = re.split(r"[\u00a0\u202f '\u2019]+", cleaned)
+    cleaned = _AMOUNT_TRAIL_RE.sub("", num.strip())
+    parts = _AMOUNT_SPLIT_RE.split(cleaned)
     if len(parts) > 1:
         # Space/apostrophe grouping is a THOUSANDS separator or nothing: the
         # groups must be threes behind a short head ("1 299,00", "12 345",
         # "1'234.50"); "1 1 1 1" is not an amount (it read 1111).
         head, *mid, last = parts
-        m = re.fullmatch(r"(\d{3})(?:[.,](\d{1,4}))?", last)
+        m = _AMOUNT_LAST_RE.fullmatch(last)
         if (not m or not head.isdigit() or not 0 < len(head) <= 3
                 or not all(len(g) == 3 and g.isdigit() for g in mid)):
             return None
@@ -324,9 +423,11 @@ def snippet_offer_price(text: str) -> Price:
 
 def _iter_ld(html: str):
     """Yield every JSON-LD object on the page, flattening @graph and arrays."""
+    if not html or ("ld+json" not in html and _LD_HINT_RE.search(html) is None):
+        return
     for blob in _LD_RE.findall(html):
         try:
-            data = json.loads(blob.strip())
+            data = _fjson.loads(blob.strip())
         except Exception:
             continue
         stack = [data]
@@ -660,18 +761,18 @@ def identity_for(*, gtin: str = "", mpn: str = "", brand: str = "", title: str =
     """
     # A GTIN is 8-14 DIGITS (GTIN-8/12/13/14); anything else in this slot is
     # not the globally unique key it was being treated as (bug 56).
-    g = re.sub(r"[^0-9]", "", gtin or "")
-    if (g.isdigit() and 8 <= len(g) <= 14 and g == re.sub(r"[^0-9A-Za-z]", "", gtin or "")
+    g = _NON_DIGITS_RE.sub("", gtin or "")
+    if (g.isdigit() and 8 <= len(g) <= 14 and g == _NON_ALNUM_RE.sub("", gtin or "")
             and _gtin_check_ok(g)):
         return f"gtin:{g}"
     m = _ASIN_RE.search(url or "")
     if m:
         return f"asin:{m.group(1).upper()}"
-    p = re.sub(r"[^0-9A-Za-z]", "", mpn or "").lower()
+    p = _NON_ALNUM_RE.sub("", mpn or "").lower()
     if len(p) >= 4 and any(ch.isdigit() for ch in p):
         return f"mpn:{p}"
 
-    words = [w for w in re.findall(r"[a-z0-9]+", f"{brand} {title}".lower())
+    words = [w for w in _WORD_ALNUM_RE.findall(f"{brand} {title}".lower())
              if w not in _STOP and w not in _SITE_WORDS]
 
     models = [i for i, w in enumerate(words) if _MODEL_RE.match(w) and not _UNIT_TOKEN_RE.match(w)]
@@ -1265,6 +1366,8 @@ def price_from_detail_html(
     url: str = "",
     title: str = "",
     default_currency: str = "USD",
+    *,
+    skip_embedded: bool = False,
 ) -> Price:
     """The detail page's OWN price from embedded state or visible/microdata DOM.
 
@@ -1272,33 +1375,169 @@ def price_from_detail_html(
     elements (``[itemprop=price]``, ``.a-price``/``.a-offscreen``/``.a-price-whole``,
     ``data-price`` and semantic price class/id outside carousels/nav/footer),
     with currency taken from the element/ancestors or ``default_currency``.
-    Meta-tag prices (``price_from_meta``) stay a separate fallback for the caller.
+    Pass ``skip_embedded=True`` when the caller already ran
+    :func:`embedded_items_from_html` to avoid re-scanning multi-MB HTML twice.
     """
     default_cur = _valid_iso_cur(default_currency) or "USD"
     if not html:
         return Price(currency=default_cur)
     scan = html[:_DETAIL_MAX_HTML]
-    page_title = _detail_title_text(scan, title)
     if not _is_detail_context(url, scan):
         return Price(currency=default_cur)
-    if page_title:
-        items = embedded_items_from_html(scan, url, title=page_title,
-                                         default_currency=default_cur)
-        unavailable = False
-        for it in items:
-            if it.price.amount is not None:
-                if _is_stale_availability(it.availability):
-                    unavailable = True
-                else:
-                    return it.price
-        if unavailable:
-            # A historical/display price on an unavailable product is not a
-            # buyable offer; do not rediscover it through a weaker DOM fallback.
-            return Price(currency=default_cur)
+    if not skip_embedded:
+        page_title = _detail_title_text(scan, title)
+        if page_title:
+            items = embedded_items_from_html(scan, url, title=page_title,
+                                             default_currency=default_cur)
+            unavailable = False
+            for it in items:
+                if it.price.amount is not None:
+                    if _is_stale_availability(it.availability):
+                        unavailable = True
+                    else:
+                        return it.price
+            if unavailable:
+                # A historical/display price on an unavailable product is not a
+                # buyable offer; do not rediscover it through a weaker DOM fallback.
+                return Price(currency=default_cur)
     dom_price = _price_from_visible_dom(scan, default_cur)
     if dom_price.amount is not None:
         return dom_price
     return Price(currency=default_cur)
+
+
+def extract_detail_page(
+    html: str,
+    url: str,
+    *,
+    title: str = "",
+    default_currency: str = "USD",
+    source: str = "",
+) -> dict[str, Any]:
+    """Single-pass detail-page extraction: JSON-LD, embedded state, meta, and DOM
+    price without re-scanning multi-MB HTML or double-running embedded extraction."""
+    default_cur = _valid_iso_cur(default_currency) or "USD"
+    jsonld_items = items_from_html(html, url, source=source, default_currency=default_cur)
+    if any(it.price.amount is not None for it in jsonld_items):
+        return {"stage": "jsonld", "items": jsonld_items, "price": Price(currency=default_cur)}
+    embedded_items = embedded_items_from_html(
+        html, url, title=title, default_currency=default_cur, source=source
+    )
+    if any(it.price.amount is not None for it in embedded_items):
+        return {"stage": "embedded", "items": embedded_items, "price": Price(currency=default_cur)}
+    meta_price = price_from_meta(html, default_currency=default_cur)
+    if meta_price.amount is not None:
+        return {"stage": "meta", "items": [], "price": meta_price}
+    dom_price = price_from_detail_html(
+        html, url, title=title, default_currency=default_cur, skip_embedded=True
+    )
+    if dom_price.amount is not None:
+        return {"stage": "detail_page", "items": [], "price": dom_price}
+    return {"stage": "none", "items": [], "price": Price(currency=default_cur)}
+
+
+def extract_passages(
+    text: str,
+    query: str,
+    *,
+    max_chars: int = 1500,
+    max_passages: int = 4,
+) -> str:
+    """BM25-weighted query-focused passage extraction for one-shot agent reads.
+
+    Splits ``text`` into natural paragraph chunks, scores each against the
+    distinctive terms in ``query`` (with exact phrase and compact model-code
+    bonuses), and returns the top-scoring passages in document order within
+    ``max_chars``.
+    """
+    if not text or not text.strip():
+        return ""
+    if len(text) <= max_chars:
+        return text.strip()
+    import math
+    from .fuse import _CODE_COMPACT, _bm25_tokens, _fold_ascii
+
+    q_terms = list(dict.fromkeys(_bm25_tokens(query)))
+    if not q_terms:
+        return text.strip()[:max_chars]
+    q_fold = " ".join(_fold_ascii(query).split())
+    q_codes = [
+        _CODE_COMPACT.sub("", t)
+        for t in q_terms
+        if any(c.isdigit() for c in t) and any(c.isalpha() for c in t)
+    ]
+
+    # Split into paragraph chunks (grouping very short headings with the next para)
+    raw_paras = [p.strip() for p in _PARA_SPLIT_RE.split(text) if p.strip()]
+    chunks: list[str] = []
+    pending_head = ""
+    for p in raw_paras:
+        if len(p) < 80 and (p.startswith("#") or not pending_head):
+            pending_head = f"{pending_head}\n{p}".strip() if pending_head else p
+            continue
+        if pending_head:
+            chunks.append(f"{pending_head}\n\n{p}")
+            pending_head = ""
+        else:
+            chunks.append(p)
+    if pending_head:
+        chunks.append(pending_head)
+    if not chunks:
+        return text.strip()[:max_chars]
+
+    q_terms_set = frozenset(q_terms)
+    n = len(chunks)
+    df: dict[str, int] = {}
+    tok_lists: list[list[str]] = []
+    for ch in chunks:
+        toks = _bm25_tokens(ch)
+        tok_lists.append(toks)
+        for t in set(toks):
+            if t in q_terms_set:
+                df[t] = df.get(t, 0) + 1
+    avg_len = max(sum(len(tl) for tl in tok_lists) / n, 1.0)
+
+    scored: list[tuple[float, int, str]] = []
+    for idx, (ch, toks) in enumerate(zip(chunks, tok_lists)):
+        tf_map: dict[str, int] = {}
+        for w in toks:
+            tf_map[w] = tf_map.get(w, 0) + 1
+        sc = 0.0
+        for term in q_terms:
+            tf = tf_map.get(term, 0)
+            if tf <= 0:
+                continue
+            idf = math.log(1.0 + (n - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5))
+            sc += idf * (tf * 2.5) / (tf + 1.5 * (0.25 + 0.75 * len(toks) / avg_len))
+        ch_fold = _fold_ascii(ch)
+        if len(q_terms) >= 2 and q_fold in ch_fold:
+            sc *= 1.35
+        if q_codes and any(c in _CODE_COMPACT.sub("", ch_fold) for c in q_codes):
+            sc += 1.2
+        # Mild lead-paragraph prior
+        if idx == 0:
+            sc += 0.15
+        scored.append((sc, idx, ch))
+
+    scored.sort(key=lambda r: (-r[0], r[1]))
+    chosen: list[tuple[int, str]] = []
+    used = 0
+    for sc, idx, ch in scored:
+        if len(chosen) >= max_passages:
+            break
+        if sc <= 0 and chosen:
+            break
+        piece = ch if len(ch) <= max_chars - used else ch[: max(0, max_chars - used - 1)].rstrip() + "…"
+        if not piece or len(piece) < 20:
+            continue
+        chosen.append((idx, piece))
+        used += len(piece) + 5
+        if used >= max_chars:
+            break
+    if not chosen:
+        return text.strip()[:max_chars]
+    chosen.sort(key=lambda r: r[0])
+    return "\n\n...\n\n".join(ch for _, ch in chosen)[:max_chars]
 
 
 #: structured_listings: cheap pre-check before any JSON is parsed -- two thirds
@@ -2360,8 +2599,9 @@ def with_listings(text: str, html: str, url: str = "", *, packages: bool | None 
             # containing the other ("Used 2023 Ford ..." / "2023 Ford ...")
             # is one item unless both carry (different) VINs.
             # The fuller copy wins ("CT1000P310SSD5-01" vs its full title).
-            name, _, rest = row.lower().partition(" | ")
-            price, has_vin = rest.split(" | ")[0], " | vin " in row.lower()
+            row_low = row.lower()
+            name, _, rest = row_low.partition(" | ")
+            price, has_vin = rest.split(" | ")[0], " | vin " in row_low
             seen = sigs.setdefault(price, [])
             dup = next((j for j, (n, v, _at) in enumerate(seen)
                         if (name in n or n in name) and not (has_vin and v)), None)

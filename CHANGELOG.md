@@ -2,6 +2,23 @@
 
 All notable changes to `searchio` are documented in this file.
 
+## [0.6.0] - 2026-12-29
+
+Major performance, keyless search diversity, and agentic workflow release (verified with 2,640 passing tests, 0 failures, and live end-to-end web, academic, news, and international shopping verification).
+
+### Highlights
+- **Transport, Caching & Storage**: Pooled Rust BoringSSL HTTP/2 Tier-1 via `se-serve` (`tier1_via_engine`), shared HTTP/2 API client, hot in-memory `Cache` LRU with `CLASSIFIER_VERSION` skip (up to **166×** faster hot reads), `orjson`-accelerated JSON shim (`_fastjson`), `StateBackend` wiring across `Cache` & `DomainStore`, SQLite memory/page-cache pragmas + `executemany` batch writes, and cross-process `qcache.sqlite` `k`-superset persistence.
+- **Keyless Search Diversity & Ranking**: Added `BraveHTML`, `Mojeek`, `GoogleNewsRSS`, `PubMed` (NCBI E-utilities), `SearXNG` (opt-in), locale-aware `Wikipedia`, and `DirectSiteDiscovery` (`/llms.txt`, recursive `<sitemapindex>`, `.xml.gz`, MkDocs `/search/search_index.json`, RSS/Atom, and 10-min host manifest cache). Added Hybrid BM25F + RRF reranking (`rerank_docs`), `decompose_query()` parallel comparison fan-out, and `relax_query()` low-recall fallback.
+- **Shopping & Extraction**: Adaptive quorum early-exit + item TTL/SWR cache + streaming detail soft-cap, zero-HTML Shopify (`/search/suggest.json`, `<url>.json`) & WooCommerce (`/wp-json/wc/store/v1/products`) JSON fast-paths, SERP-snippet price ranking & opt-in fallback, single-pass `extract_detail_page()`, `selectolax` fast article+table markdown (**6×** faster), `lean_read_pypi`, compiled `blocks.classify()` alternations, and cached embedded key bitmasks.
+- **Agentic, Swarm & API Surfaces**: One-shot `search_and_read` with BM25 query-focused passages across Engine, HTTP (`/search_read`), MCP, and Swarm workers; batch `POST /search_many` & `POST /read_many` HTTP endpoints with `Server-Timing`; extended `fastcli` daemon forwarding (`read`, `items`); parallel `deep_search` pagination; Swarm pre-plan `_recon()`, `worker_model` tiering, cross-worker `shared_reads`, prompt-cache cost accounting, and streaming `synth_delta` synthesis.
+
+---
+
+## [0.5.0] - 2026-12-28
+- Generalized international shopping & retrieval without hardcoded country/retailer lists, improved WAF/block classification, and hardened transport failover.
+
+---
+
 ## [0.4.0] - 2026-12-20
 
 Major performance, stability, and enterprise readiness release (verified with 2,501 passing tests, 0 failures, 0 warnings, and controlled A/B extraction parity checks).

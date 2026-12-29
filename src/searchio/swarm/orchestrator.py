@@ -186,12 +186,34 @@ class Orchestrator:
 
     # ── phases ───────────────────────────────────────────────────────────────
 
+    async def _recon(self, question: str) -> str:
+        """Fast pre-plan recon search (bounded to 2.5 s) so the planner sees
+        real current terminology, entities, and sources instead of planning blind."""
+        if not getattr(self.s, "swarm_recon", False):
+            return ""
+        search_fn = getattr(self.engine, "search", None)
+        if not callable(search_fn):
+            return ""
+        try:
+            res = await asyncio.wait_for(search_fn(question, k=6), timeout=2.5)
+        except Exception:  # noqa: BLE001 -- recon is strictly best-effort
+            return ""
+        docs = getattr(res, "docs", None) or []
+        if not docs:
+            return ""
+        lines = ["Initial recon snippets (use to sharpen subtask angles and terminology):"]
+        for i, d in enumerate(docs[:6], 1):
+            lines.append(f"{i}. {d.title[:140]} ({d.url})\n   {d.snippet[:200]}")
+        return "\n".join(lines)
+
     async def plan(self, question: str, budget: Budget) -> ResearchPlan:
+        recon = await self._recon(question)
+        prompt = f"{question}\n\n{recon}" if recon else question
         resp = await self.client.messages.create(
             model=self.model,
             max_tokens=4096,
             system=PLANNER_SYSTEM,
-            messages=[{"role": "user", "content": question}],
+            messages=[{"role": "user", "content": prompt}],
             thinking={"type": "adaptive"},
             output_config={"effort": self.s.lead_effort, "format": {
                 "type": "json_schema", "schema": PLAN_SCHEMA
@@ -253,15 +275,22 @@ class Orchestrator:
     async def dispatch(self, plan: ResearchPlan, budget: Budget) -> list[WorkerReport]:
         """Run every subtask concurrently, bounded by the configured limit."""
         sem = asyncio.Semaphore(self.s.worker_concurrency)
+        # Share fetched page reads across sibling workers in this run so two
+        # workers never re-fetch/re-extract the same URL independently.
+        shared_reads: dict[str, Doc] = {}
+        worker_model = (getattr(self.s, "worker_model", "") or "").strip() or self.model
 
         async def one(st: SubTask) -> WorkerReport:
             async with sem:
                 await self._emit("worker_start", {"id": st.id, "objective": st.objective})
                 try:
-                    report = await Worker(
+                    worker = Worker(
                         self.engine, self.client, st, budget,
-                        effort=self.s.worker_effort, model=self.model,
-                    ).run()
+                        effort=self.s.worker_effort, model=worker_model,
+                    )
+                    if hasattr(worker, "shared_reads"):
+                        worker.shared_reads = shared_reads
+                    report = await worker.run()
                 except Exception as exc:  # noqa: BLE001
                     # One worker crashing must not lose the wave (bug 77):
                     # gather() without return_exceptions aborted /research
@@ -287,14 +316,20 @@ class Orchestrator:
         self, question: str, plan: ResearchPlan, reports: list[WorkerReport], budget: Budget
     ) -> str:
         brief = [f"# Question\n{question}\n", f"# Interpretation\n{plan.interpretation}\n"]
+        subtask_by_id = {s.id: s for s in plan.subtasks}
+        seen_claims: set[str] = set()
         for r in reports:
-            st = next((s for s in plan.subtasks if s.id == r.subtask_id), None)
+            st = subtask_by_id.get(r.subtask_id)
             brief.append(f"\n## Worker {r.subtask_id}: {st.objective if st else ''}")
             if r.error:
                 brief.append(f"FAILED: {r.error}")
                 continue
             brief.append(r.summary)
             for f in r.findings:
+                ck = " ".join(f.claim.lower().split())
+                if ck in seen_claims:
+                    continue
+                seen_claims.add(ck)
                 cites = " ".join(f"[{c.title or c.url}]({c.url})" for c in f.citations)
                 brief.append(f"- ({f.confidence}) {f.claim}"
                              + (f" — {f.detail}" if f.detail else "")
@@ -306,16 +341,58 @@ class Orchestrator:
             if r.gaps:
                 brief.append("Gaps: " + "; ".join(r.gaps))
 
-        resp = await self.client.messages.create(
-            model=self.model,
-            max_tokens=8192,
-            system=SYNTH_SYSTEM,
-            messages=[{"role": "user", "content": "\n".join(brief)}],
-            thinking={"type": "adaptive"},
-            output_config={"effort": self.s.lead_effort},
+        synth_system: Any = (
+            [{"type": "text", "text": SYNTH_SYSTEM, "cache_control": {"type": "ephemeral"}}]
+            if type(self.client).__name__ == "AsyncAnthropic"
+            else SYNTH_SYSTEM
         )
-        budget.record(resp.usage.input_tokens, resp.usage.output_tokens)
-        text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip()
+        stream_fn = getattr(self.client.messages, "stream", None)
+        if (
+            self._progress is not None
+            and callable(stream_fn)
+            and getattr(self.s, "swarm_stream_synth", True)
+        ):
+            try:
+                chunks: list[str] = []
+                async with stream_fn(
+                    model=self.model,
+                    max_tokens=8192,
+                    system=synth_system,
+                    messages=[{"role": "user", "content": "\n".join(brief)}],
+                    thinking={"type": "adaptive"},
+                    output_config={"effort": self.s.lead_effort},
+                ) as stream:
+                    async for delta in stream.text_stream:
+                        if delta:
+                            chunks.append(delta)
+                            await self._emit("synth_delta", {"text": delta})
+                    resp = await stream.get_final_message()
+                budget.record(resp.usage.input_tokens, resp.usage.output_tokens)
+                text = "".join(chunks).strip() or "".join(
+                    b.text for b in resp.content if getattr(b, "type", "") == "text"
+                ).strip()
+            except Exception:  # noqa: BLE001 -- fall back cleanly to non-streaming create
+                resp = await self.client.messages.create(
+                    model=self.model,
+                    max_tokens=8192,
+                    system=synth_system,
+                    messages=[{"role": "user", "content": "\n".join(brief)}],
+                    thinking={"type": "adaptive"},
+                    output_config={"effort": self.s.lead_effort},
+                )
+                budget.record(resp.usage.input_tokens, resp.usage.output_tokens)
+                text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip()
+        else:
+            resp = await self.client.messages.create(
+                model=self.model,
+                max_tokens=8192,
+                system=synth_system,
+                messages=[{"role": "user", "content": "\n".join(brief)}],
+                thinking={"type": "adaptive"},
+                output_config={"effort": self.s.lead_effort},
+            )
+            budget.record(resp.usage.input_tokens, resp.usage.output_tokens)
+            text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip()
         if getattr(resp, "stop_reason", "") == "refusal" or not text:
             # A refusal or an empty reply at the LAST step used to ship as
             # answer="" with no warning -- a successful-looking nothing

@@ -87,11 +87,11 @@ class HealthStore:
         h = p.health
         opened_wall = (time.time() - (time.monotonic() - h.opened_at)) if h.opened_at else 0.0
         try:
-            self._db.execute(
-                "INSERT OR REPLACE INTO health VALUES (?,?,?,?,?,?,?,?,?)",
-                (p.name, h.calls, h.failures, h.consecutive_failures, h.ema_latency_ms,
-                 h.ema_success, opened_wall, h.last_error, time.time()))
-            self._db.commit()
+            with self._db.transaction():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO health VALUES (?,?,?,?,?,?,?,?,?)",
+                    (p.name, h.calls, h.failures, h.consecutive_failures, h.ema_latency_ms,
+                     h.ema_success, opened_wall, h.last_error, time.time()))
         except sqlite3.Error:
             pass
 
@@ -136,9 +136,9 @@ class HoldStore:
         if self._db is None:
             return
         try:
-            self._db.execute("INSERT OR REPLACE INTO holds VALUES (?, ?)",
-                             (provider, time.time() + seconds))
-            self._db.commit()
+            with self._db.transaction():
+                self._db.execute("INSERT OR REPLACE INTO holds VALUES (?, ?)",
+                                 (provider, time.time() + seconds))
         except sqlite3.Error:
             pass
 
@@ -146,8 +146,8 @@ class HoldStore:
         if self._db is None:
             return
         try:
-            self._db.execute("DELETE FROM holds WHERE provider = ?", (provider,))
-            self._db.commit()
+            with self._db.transaction():
+                self._db.execute("DELETE FROM holds WHERE provider = ?", (provider,))
         except sqlite3.Error:
             pass
 

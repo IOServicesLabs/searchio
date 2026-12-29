@@ -888,15 +888,28 @@ async def deep_search(engine: Any, url: str = "", *, site: str = "", query: dict
                 new.append(r)
         entry = {"page": n, "url": cur, "rows": len(got), "new": len(new), "via": res.via, "found_by": how}
         if n == 1:
-            total = embedded.reported_total(data=data)
-            if total is None:
-                from .extract import _result_count
+            if len(html) >= 65536:
+                def _p1_meta():
+                    tot = embedded.reported_total(data=data)
+                    if tot is None:
+                        from .extract import _result_count
+                        tot = _result_count(html)
+                    flt = verify_filters(
+                        expect, state=embedded.page_state(data=data),
+                        chips=embedded.selected_chips(html, data=data), rows=got,
+                        asked_url=url, final_url=final, unsupported=unsupported)
+                    return tot, flt
+                total, filters = await asyncio.to_thread(_p1_meta)
+            else:
+                total = embedded.reported_total(data=data)
+                if total is None:
+                    from .extract import _result_count
 
-                total = _result_count(html)
-            filters = verify_filters(
-                expect, state=embedded.page_state(data=data),
-                chips=embedded.selected_chips(html, data=data), rows=got,
-                asked_url=url, final_url=final, unsupported=unsupported)
+                    total = _result_count(html)
+                filters = verify_filters(
+                    expect, state=embedded.page_state(data=data),
+                    chips=embedded.selected_chips(html, data=data), rows=got,
+                    asked_url=url, final_url=final, unsupported=unsupported)
             if final != cur:
                 entry["final_url"] = final
         if n > 1 and filters.get("applied"):
@@ -950,6 +963,148 @@ async def deep_search(engine: Any, url: str = "", *, site: str = "", query: dict
         if not backlog:
             stopped = "no next page found"
             break
+
+        # Speculative parallel pagination: when the top next-page URL uses a
+        # deterministic numeric page parameter/path (e.g. ?page=2 or /page/2)
+        # and deep_search_parallel_pages is on, extrapolate pages N+1..N+3 and
+        # fetch them concurrently (preserving strict page-order filter checks
+        # and dedupe) instead of paying serial RTT + sleeps.
+        def _extrapolate_numeric_pages(first_cand: dict, count: int) -> list[dict]:
+            from .paging import _PAGE_PARAMS, _PAGE_PATH, _with_param
+
+            u_str = first_cand["url"]
+            how_str = first_cand["how"]
+            parsed = urlsplit(u_str)
+            qs = parse_qsl(parsed.query, keep_blank_values=True)
+            for k_q, v_q in qs:
+                if k_q.lower() in _PAGE_PARAMS and v_q.isdigit():
+                    start_p = int(v_q)
+                    if start_p >= 2:
+                        return [
+                            {"url": _with_param(u_str, k_q, str(start_p + i)), "how": how_str}
+                            for i in range(count)
+                        ]
+            m_path = _PAGE_PATH.search(parsed.path)
+            if m_path:
+                num_str = m_path.group(2) or m_path.group(3)
+                if num_str and num_str.isdigit() and int(num_str) >= 2:
+                    start_p = int(num_str)
+                    prefix = m_path.group(1) or ""
+                    suffix = m_path.group(4) or ""
+                    out_cands: list[dict] = []
+                    for i in range(count):
+                        repl = f"{prefix}{start_p + i}{suffix}"
+                        new_path = parsed.path[: m_path.start()] + repl + parsed.path[m_path.end():]
+                        out_cands.append({"url": parsed._replace(path=new_path).geturl(), "how": how_str})
+                    return out_cands
+            return []
+
+        par_on = bool(setting("deep_search_parallel_pages", True))
+        want_more = max_pages - len(pages)
+        num_batch = (
+            _extrapolate_numeric_pages(backlog[0], min(want_more, 3))
+            if (par_on and want_more >= 2 and backlog)
+            else []
+        )
+        num_batch = [bc for bc in num_batch if bc["url"] not in tried]
+        if len(num_batch) >= 2:
+            batch_cands = num_batch
+            backlog.pop(0)
+            for bc in batch_cands:
+                tried.add(bc["url"])
+
+            async def _fetch_one_page(idx_offset: int, cand: dict):
+                if page_delay > 0 and idx_offset > 0:
+                    await asyncio.sleep(min(page_delay, 0.35) * idx_offset)
+                try:
+                    r_p = await engine.fetch(cand["url"])
+                except SearchioError as exc:
+                    return cand, None, exc
+                h_p = r_p.body or ""
+                f_p = r_p.final_url or cand["url"]
+                if len(h_p) >= 32768:
+                    d_p, g_p = await asyncio.to_thread(
+                        lambda: ((dd := embedded.blobs(h_p)), page_rows(h_p, f_p, data=dd))
+                    )
+                else:
+                    d_p = embedded.blobs(h_p)
+                    g_p = page_rows(h_p, f_p, data=d_p)
+                return cand, (r_p, h_p, f_p, d_p, g_p), None
+
+            fetched_batch = await asyncio.gather(
+                *(_fetch_one_page(i, bc) for i, bc in enumerate(batch_cands))
+            )
+            stop_now = False
+            last_html, last_final, last_data, last_got, last_res = html, final, data, got, res
+            for cand, payload, exc in fetched_batch:
+                n_b = len(pages) + 1
+                if exc is not None or payload is None:
+                    pages.append({"page": n_b, "url": cand["url"], "rows": 0, "new": 0,
+                                  "error": _fail(exc) if exc else "fetch failed"})
+                    stopped = f"page {n_b} failed"
+                    stop_now = True
+                    break
+                r_p, h_p, f_p, d_p, g_p = payload
+                new_b = []
+                for rr in g_p:
+                    kk = _key(rr)
+                    if kk not in seen:
+                        seen.add(kk)
+                        rr["page"] = n_b
+                        new_b.append(rr)
+                entry_b = {"page": n_b, "url": cand["url"], "rows": len(g_p),
+                           "new": len(new_b), "via": r_p.via, "found_by": cand["how"]}
+                if filters.get("applied"):
+                    st_b = embedded.page_state(data=d_p)
+                    ag_b = verify_filters(
+                        {k: v for k, v in expect.items() if k in filters["applied"]},
+                        state=st_b, chips=embedded.selected_chips(h_p, data=d_p),
+                    )
+                    lost_b = ag_b["not_applied"] if st_b else []
+                    if lost_b:
+                        entry_b.update(new=0, filters_lost=lost_b)
+                        pages.append(entry_b)
+                        stopped = f"page {n_b} no longer applied: {', '.join(lost_b)} (its rows were dropped)"
+                        for rr in new_b:
+                            seen.discard(_key(rr))
+                        stop_now = True
+                        break
+                if not new_b:
+                    pages.append(entry_b)
+                    stopped = "the next page added no new rows"
+                    stop_now = True
+                    break
+                pages.append(entry_b)
+                rows += new_b
+                last_html, last_final, last_data, last_got, last_res = h_p, f_p, d_p, g_p, r_p
+                if len(rows) >= max_rows:
+                    stopped = f"row limit ({max_rows})"
+                    stop_now = True
+                    break
+                if len(pages) >= max_pages:
+                    stopped = f"page limit ({max_pages})"
+                    stop_now = True
+                    break
+                if total is not None and len(rows) >= total:
+                    stopped = "every reported result is in hand"
+                    stop_now = True
+                    break
+            if stop_now:
+                break
+            backlog = [c for c in next_pages(last_html, last_final, data=last_data, rows_on_page=len(last_got),
+                                             more_expected=bool(total and total > len(rows)))
+                       if c["url"] not in tried
+                       and urlsplit(c["url"]).scheme in ("http", "https")
+                       and _domain_of(c["url"]) == _domain_of(last_final)]
+            if not backlog:
+                stopped = "no next page found"
+                break
+            nxt = backlog.pop(0)
+            cur, how = nxt["url"], nxt["how"]
+            if page_delay > 0 and not getattr(last_res, "from_cache", False):
+                await asyncio.sleep(page_delay)
+            continue
+
         nxt = backlog.pop(0)
         cur, how = nxt["url"], nxt["how"]
         if page_delay > 0 and not getattr(res, "from_cache", False):

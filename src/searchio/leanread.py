@@ -15,10 +15,13 @@ changes what the agent asked for: the Doc keeps the ORIGINAL url.
 
 from __future__ import annotations
 
+from . import _fastjson as _fjson
 import json
 import re
 import urllib.parse
 from typing import Callable
+
+_PYPI = re.compile(r"^https?://(?:www\.)?pypi\.org/project/([A-Za-z0-9_.\-]+)(?:/([A-Za-z0-9_.\-+!]+))?/?(?:[?#].*)?$")
 
 _WIKI = re.compile(r"^https?://([a-z\-]{2,12})\.(?:m\.)?wikipedia\.org/wiki/([^?#]+)$")
 _ARXIV_PDF = re.compile(r"^https?://(?:export\.)?arxiv\.org/pdf/([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?)(?:\.pdf)?/?$")
@@ -59,12 +62,14 @@ _STACK = re.compile(r"^https?://(?:www\.)?(stackoverflow\.com|superuser\.com|ser
 _PUBMED = re.compile(r"^https?://(?:www\.)?pubmed\.ncbi\.nlm\.nih\.gov/([0-9]{1,9})/?(?:[?#].*)?$")
 _PMC = re.compile(r"^https?://(?:pmc\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov/pmc)"
                   r"/articles/PMC([0-9]{1,9})/?(?:[?#].*)?$")
-#: Publishers whose article pages refuse this client at tier 0 AND tier 1
-#: (Cloudflare/Akamai 403, 2026-10-28 probe) and carry the DOI in the URL.
-_DOI_HOSTS = ("onlinelibrary.wiley.com", "www.ahajournals.org", "www.tandfonline.com",
-              "journals.sagepub.com", "pubs.acs.org", "www.nejm.org", "www.science.org", "www.pnas.org")
-_PUB_DOI = re.compile(r"^https?://(" + "|".join(re.escape(h) for h in _DOI_HOSTS) + r")"
-                      r"/doi/(?:(?:full|abs|epdf|pdf|epub|reader)/)?(10\.[0-9]{4,9}/[^?#]+?)/?(?:[?#].*)?$")
+#: Universal publisher DOI path pattern (works on any academic host without a
+#: hardcoded publisher allowlist: Wiley, ACS, Taylor & Francis, ACM, APS, BMJ,
+#: SAGE, PNAS, Science, NEJM, Emerald, Oxford Academic, etc.).
+_PUB_DOI = re.compile(
+    r"^https?://[^/?#]+(?:/[^?#]*?)?/doi/(?:(?:full|abs|abstract|epdf|pdf|epub|reader|html)/)?"
+    r"(10\.[0-9]{4,9}/[^?#]+?)/?(?:[?#].*)?$",
+    re.I,
+)
 _GITLAB = re.compile(r"^https?://gitlab\.com/((?:[A-Za-z0-9_.\-]+/)+[A-Za-z0-9_.\-]+)/?$")
 _GITLAB_RESERVED = {"explore", "users", "help", "dashboard", "groups", "search", "admin", "projects",
                     "-", "api", "assets", "uploads"}
@@ -111,7 +116,7 @@ def _wiki(url: str) -> tuple[str, Build] | None:
 
     def build(body: str):
         try:
-            pages = json.loads(body)["query"]["pages"]
+            pages = _fjson.loads(body)["query"]["pages"]
         except (ValueError, KeyError, TypeError):
             return None
         page = pages[0] if pages else {}
@@ -205,7 +210,7 @@ def _mdn(url: str) -> tuple[str, Build] | None:
         from .net.blocks import visible_text
 
         try:
-            doc = json.loads(body)["doc"]
+            doc = _fjson.loads(body)["doc"]
         except (ValueError, KeyError, TypeError):
             return None
         parts = []
@@ -287,7 +292,7 @@ def _github_issue(url: str):
 
     def build(issue_body: str, comments_body: str):
         try:
-            issue, comments = json.loads(issue_body), json.loads(comments_body)
+            issue, comments = _fjson.loads(issue_body), _fjson.loads(comments_body)
         except ValueError:
             return None
         if not isinstance(issue, dict) or "title" not in issue or not isinstance(comments, list):
@@ -326,7 +331,7 @@ def _github_tree(url: str):
 
     def listing(body: str):
         try:
-            items = json.loads(body)
+            items = _fjson.loads(body)
         except ValueError:
             return None
         if not isinstance(items, list) or not items or not all(
@@ -383,7 +388,7 @@ def _github_releases(url: str):
 
     def build(body: str):
         try:
-            data = json.loads(body)
+            data = _fjson.loads(body)
         except ValueError:
             return None
         rels = [data] if isinstance(data, dict) else data
@@ -627,7 +632,7 @@ def _stackexchange(url: str):
 
     def build(q_body: str, a_body: str):
         try:
-            qd, ad = json.loads(q_body), json.loads(a_body)
+            qd, ad = _fjson.loads(q_body), _fjson.loads(a_body)
         except ValueError:
             return None
         items = qd.get("items") if isinstance(qd, dict) else None
@@ -731,7 +736,10 @@ def _publisher_doi(url: str):
     m = _PUB_DOI.match(url)
     if not m:
         return None
-    return doi_candidates(urllib.parse.unquote(m.group(2)))
+    doi = _DOI_TAIL.sub("", urllib.parse.unquote(m.group(1)))
+    if "/" not in doi or len(doi.split("/", 1)[1]) < 2:
+        return None
+    return doi_candidates(doi)
 
 
 #: A DOI inside a URL path (``/doi/full/10.1145/3686994``, ``/article/10.1088/...``).
@@ -758,7 +766,7 @@ def doi_candidates(doi: str):
 
     def build(cr_body: str, oa_body: str = ""):
         try:
-            msg = json.loads(cr_body).get("message")
+            msg = _fjson.loads(cr_body).get("message")
         except (ValueError, AttributeError):
             return None
         if not isinstance(msg, dict) or not msg.get("title"):
@@ -772,7 +780,7 @@ def doi_candidates(doi: str):
         oa_url = ""
         if oa_body:
             try:
-                w = json.loads(oa_body)
+                w = _fjson.loads(oa_body)
             except ValueError:
                 w = {}
             inv = w.get("abstract_inverted_index") if isinstance(w, dict) else None
@@ -800,7 +808,7 @@ def _rxiv(url: str):
 
     def build(body: str):
         try:
-            coll = json.loads(body).get("collection")
+            coll = _fjson.loads(body).get("collection")
         except (ValueError, AttributeError):
             return None
         if not isinstance(coll, list) or not coll:
@@ -831,7 +839,7 @@ def _semantic_scholar(url: str):
 
     def build(body: str):
         try:
-            p = json.loads(body)
+            p = _fjson.loads(body)
         except ValueError:
             return None
         if not isinstance(p, dict) or not p.get("title"):
@@ -849,9 +857,50 @@ def _semantic_scholar(url: str):
     return lean, build
 
 
+def _pypi(url: str) -> tuple[str, Build] | None:
+    """PyPI project page (~120 KB HTML) -> PyPI JSON API (~6 KB structured)."""
+    m = _PYPI.match(url)
+    if not m:
+        return None
+    pkg, ver = m.group(1), m.group(2)
+    api = (
+        f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/{urllib.parse.quote(ver)}/json"
+        if ver else f"https://pypi.org/pypi/{urllib.parse.quote(pkg)}/json"
+    )
+
+    def build(body: str):
+        try:
+            info = _fjson.loads(body).get("info")
+        except (ValueError, AttributeError, TypeError):
+            return None
+        if not isinstance(info, dict) or not info.get("name"):
+            return None
+        title = f"{info['name']} {info.get('version', '')}".strip()
+        summary = (info.get("summary") or "").strip()
+        desc = (info.get("description") or "").strip()
+        req = (info.get("requires_python") or "").strip()
+        lic = (info.get("license") or "").strip()[:80]
+        header = " | ".join(
+            p for p in (
+                f"Version: {info.get('version', '')}" if info.get("version") else "",
+                f"Python: {req}" if req else "",
+                f"License: {lic}" if lic else "",
+                f"Home: {info.get('home_page') or (info.get('project_urls') or {}).get('Homepage') or ''}".strip()
+                if (info.get("home_page") or (info.get("project_urls") or {}).get("Homepage")) else "",
+            )
+            if p
+        )
+        parts = [f"# {title}", summary, header, desc[:24000]]
+        text = "\n\n".join(p for p in parts if p)
+        return (title, text) if text else None
+
+    return api, build
+
+
 #: knob -> rewrite
 REWRITES: tuple[tuple[str, Callable[[str], "tuple[str, Build] | None"]], ...] = (
     ("lean_read_wikipedia", _wiki),
+    ("lean_read_pypi", _pypi),
     ("lean_read_arxiv", _arxiv),
     ("lean_read_github", _github),
     ("lean_read_mdn", _mdn),
@@ -976,7 +1025,7 @@ class AltStore:
     def __init__(self, path) -> None:
         self.path = path
         try:
-            self.map: dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
+            self.map: dict[str, str] = _fjson.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.map = {}
 

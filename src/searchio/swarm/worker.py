@@ -74,13 +74,15 @@ class Worker:
     """Runs one subtask to completion."""
 
     def __init__(self, engine, client, subtask: SubTask, budget: Budget, *,
-                 effort: str = "low", model: str = ""):
+                 effort: str = "low", model: str = "",
+                 shared_reads: dict | None = None):
         self.engine = engine
         self.client = client
         self.subtask = subtask
         self.budget = budget
         self.effort = effort
         self.model = model or engine.s.model
+        self.shared_reads = shared_reads
         self.system = worker_system(budget.max_tool_calls_per_worker)
         #: The forced submit turn's last failure (exception / refusal), for
         #: the fallback report's error field (bug 64).
@@ -121,7 +123,9 @@ class Worker:
         return slots
 
     async def run(self) -> WorkerReport:
-        bridge = ToolBridge(self.engine, subtask_id=self.subtask.id)
+        bridge = ToolBridge(
+            self.engine, subtask_id=self.subtask.id, shared_reads=self.shared_reads
+        )
         messages: list[dict] = [{"role": "user", "content": self._prompt()}]
         max_calls = self.budget.max_tool_calls_per_worker
         budget_stopped = False

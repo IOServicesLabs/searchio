@@ -239,6 +239,12 @@ _SOFT_404_TEXT_MARKERS: tuple[str, ...] = (
     "we couldn’t find that item",
     "we could not find that item",
 )
+# Single-pass compiled C-level alternations for hot-path marker scanning
+_BLOCK_MARKUP_RE = re.compile("|".join(re.escape(m) for m in _BLOCK_MARKUP))
+_BLOCK_TITLES_RE = re.compile("|".join(re.escape(m) for m in _BLOCK_TITLES))
+_SMALL_BLOCK_TITLES_RE = re.compile("|".join(re.escape(m) for m in _SMALL_BLOCK_TITLES))
+_BLOCK_STRONG_RE = re.compile("|".join(re.escape(m) for m in _BLOCK_MARKERS_STRONG))
+_SOFT_404_TEXT_RE = re.compile("|".join(re.escape(m) for m in _SOFT_404_TEXT_MARKERS))
 # Error enums are decisive only as values of structured error fields. A raw
 # substring also matches translation tables shipped on healthy products.
 _SOFT_404_STATE_RE = re.compile(
@@ -659,12 +665,12 @@ def classify(
     if ctype and "html" not in ctype and "text" not in ctype:
         return Verdict(False, reason=f"not_html:{ctype.split(';')[0]}", vendor=vendor)
 
-    # Fast path for large clean HTML bodies (>32 KB with no U+FFFD mojibake):
-    # stop scanning once visible text exceeds max(1500, min_text) since every
-    # widget/marker/shell/thin check only runs below 1500 visible chars and
-    # <title> only inspects body[:8192].
+    # Fast path for large clean HTML bodies (>32 KB with no U+FFFD mojibake in
+    # the leading 128 KB window): stop scanning once visible text exceeds
+    # max(1500, min_text) since every widget/marker/shell/thin check only runs
+    # below 1500 visible chars and <title> only inspects body[:8192].
     need = max(1500, min_text)
-    if len(body) > 32768 and "\ufffd" not in body:
+    if len(body) > 32768 and "\ufffd" not in body[:131072]:
         text, truncated = _visible_text_bounded(body, need)
     else:
         text = visible_text(body)
@@ -680,12 +686,13 @@ def classify(
     # substantively empty, which every real interstitial is.
     if n < 1500:
         blow = body.lower()
-        for m in _BLOCK_MARKUP:
-            if m in blow:
-                return Verdict(
-                    False, blocked=True, vendor=vendor or _MARKUP_VENDOR.get(m),
-                    reason=f"widget:{m}", text_len=n
-                )
+        mm = _BLOCK_MARKUP_RE.search(blow)
+        if mm:
+            m = mm.group(0)
+            return Verdict(
+                False, blocked=True, vendor=vendor or _MARKUP_VENDOR.get(m),
+                reason=f"widget:{m}", text_len=n
+            )
     if len(body) < 400000 and n < 4000:
         # This is independent of the small-page branch: a compact Amazon
         # "Continue shopping" form has the same decisive markup as one wrapped
@@ -712,17 +719,17 @@ def classify(
     # rescue launched for a page the cheap tier had already served).
     tm = _TITLE_RE.search(body[:8192])
     title_low = re.sub(r"\s+", " ", tm.group(1)).strip().lower() if tm else ""
-    for m in _BLOCK_TITLES:
-        if m in title_low:
-            return Verdict(False, blocked=True, vendor=vendor, reason=f"title:{m}", text_len=n)
+    mt = _BLOCK_TITLES_RE.search(title_low)
+    if mt:
+        return Verdict(False, blocked=True, vendor=vendor, reason=f"title:{mt.group(0)}", text_len=n)
     if n < 4000:
-        for m in _SMALL_BLOCK_TITLES:
-            if m in title_low:
-                return Verdict(False, blocked=True, vendor=vendor, reason=f"title:{m}", text_len=n)
+        mst = _SMALL_BLOCK_TITLES_RE.search(title_low)
+        if mst:
+            return Verdict(False, blocked=True, vendor=vendor, reason=f"title:{mst.group(0)}", text_len=n)
     if n < 1500:
-        for m in _BLOCK_MARKERS_STRONG:
-            if m in low:
-                return Verdict(False, blocked=True, vendor=vendor, reason=f"marker:{m}", text_len=n)
+        ms = _BLOCK_STRONG_RE.search(low)
+        if ms:
+            return Verdict(False, blocked=True, vendor=vendor, reason=f"marker:{ms.group(0)}", text_len=n)
         if _EDGE_REF.search(text):
             return Verdict(False, blocked=True, vendor=vendor or "akamai", reason="edge_ref", text_len=n)
     if n < 800:
@@ -739,10 +746,22 @@ def classify(
     # browser clears the vendor's challenge. An explicit machine-readable error
     # state remains decisive after ads/recommendations hydrate around it. The
     # visible-text path is conservative and only examines an untruncated page.
-    if _SOFT_404_STATE_RE.search(body):
+    if len(body) <= 524288:
+        _has_err_code = ("ERROR_CODE_" in body or "error_code_" in body)
+    else:
+        # Check head (256 KB) and tail (256 KB, where __NEXT_DATA__ lives) to
+        # avoid scanning megabytes of inline assets on healthy pages.
+        _head, _tail = body[:262144], body[-262144:]
+        _has_err_code = (
+            "ERROR_CODE_" in _head or "error_code_" in _head
+            or "ERROR_CODE_" in _tail or "error_code_" in _tail
+        )
+    if _has_err_code and _SOFT_404_STATE_RE.search(body):
         return Verdict(False, reason="http_404", vendor=vendor, text_len=n)
-    if n < 12000 and not truncated and any(m in text.lower() for m in _SOFT_404_TEXT_MARKERS):
-        return Verdict(False, reason="http_404", vendor=vendor, text_len=n)
+    if n < 12000 and not truncated:
+        tlow = low if low else text.lower()
+        if _SOFT_404_TEXT_RE.search(tlow):
+            return Verdict(False, reason="http_404", vendor=vendor, text_len=n)
 
     # ── Mojibake ─────────────────────────────────────────────────────────────
     # A body heavy with U+FFFD replacement chars was decoded against the wrong

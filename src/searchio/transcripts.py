@@ -113,9 +113,56 @@ def _load_api():
 _ORIG_LOAD_API = _load_api
 
 
+_WS_RE = re.compile(r"\s+")
+
+
 def _clean(text: str) -> str:
     """One segment, one line: captions embed newlines and HTML entities."""
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+    if not text:
+        return ""
+    if "&" in text:
+        text = html.unescape(text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def search_transcript(
+    transcript: Transcript, query: str, *, max_matches: int = 5, window_segments: int = 1
+) -> list[dict[str, Any]]:
+    """Find timestamped caption excerpts matching ``query`` inside a Transcript."""
+    from .fuse import _bm25_tokens, _fold_ascii
+
+    terms = list(dict.fromkeys(_bm25_tokens(query)))
+    segs = transcript.segments
+    if not terms or not segs:
+        return []
+    scored: list[tuple[int, int]] = []
+    for i, seg in enumerate(segs):
+        low = _fold_ascii(seg.text)
+        hits = sum(1 for t in terms if t in low)
+        if hits:
+            scored.append((hits, i))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    picked: list[int] = []
+    for _h, idx in scored:
+        if any(abs(idx - p) <= window_segments for p in picked):
+            continue
+        picked.append(idx)
+        if len(picked) >= max(1, max_matches):
+            break
+    out: list[dict[str, Any]] = []
+    for idx in sorted(picked):
+        lo = max(0, idx - window_segments)
+        hi = min(len(segs), idx + window_segments + 1)
+        start = segs[lo].start
+        mm, ss = divmod(int(start), 60)
+        out.append({
+            "timestamp": f"{mm:02d}:{ss:02d}",
+            "start_s": round(start, 2),
+            "text": " ".join(s.text for s in segs[lo:hi]),
+        })
+    return out
 
 
 def _map_error(exc: Exception) -> TranscriptError:
@@ -153,12 +200,13 @@ async def fetch_transcript(
     if cache_ok:
         hit = _TRANSCRIPT_CACHE.get(cache_key)
         if hit is not None and hit[0] > time.monotonic():
-            return hit[1].model_copy(deep=True)
+            return hit[1].model_copy(update={"segments": list(hit[1].segments)})
         existing = _TRANSCRIPT_INFLIGHT.get(cache_key)
         if existing is not None:
             await asyncio.wait({existing})
             if not existing.cancelled():
-                return existing.result().model_copy(deep=True)
+                res_t = existing.result()
+                return res_t.model_copy(update={"segments": list(res_t.segments)})
 
     fut = asyncio.get_running_loop().create_future() if cache_ok else None
     if fut is not None:

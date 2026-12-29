@@ -95,6 +95,14 @@ class DomainLimiter:
     def rate_for(self, domain: str) -> float:
         return self._bucket(domain).rate
 
+    def peek_wait(self, domain: str) -> float:
+        """Estimated seconds until one token is available for ``domain`` (0.0 if ready)."""
+        b = self._buckets.get(domain)
+        if b is None:
+            return 0.0
+        b.refill()
+        return 0.0 if b.tokens >= 1.0 else (1.0 - b.tokens) / max(b.rate, FLOOR)
+
     async def acquire(self, domain: str, max_wait: float | None = None) -> None:
         """Block until this domain may be hit again.
 
@@ -240,10 +248,11 @@ class RateStore:
             return
         now = time.time()
         try:
-            self._db.execute("DELETE FROM rates")
-            for d, r in limiter.learned().items():
-                self._db.execute("INSERT OR REPLACE INTO rates VALUES (?, ?, ?)", (d, r, now))
-            self._db.commit()
+            rows = [(d, r, now) for d, r in limiter.learned().items()]
+            with self._db.transaction():
+                self._db.execute("DELETE FROM rates")
+                if rows:
+                    self._db.executemany("INSERT OR REPLACE INTO rates VALUES (?, ?, ?)", rows)
         except Exception:  # noqa: BLE001
             pass
 

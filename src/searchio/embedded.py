@@ -33,6 +33,7 @@ from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 from functools import lru_cache
+from . import _fastjson as _fjson
 from .extract import parse_price
 
 _SCRIPT_OPEN = re.compile(r"<script\b", re.I)
@@ -81,14 +82,16 @@ def blobs(html: str) -> list[tuple[str, Any]]:
             if raw.startswith("<!--"):
                 raw = raw[4:].rsplit("-->", 1)[0]
             try:
-                out.append((label, json.loads(raw)))
+                out.append((label, _fjson.loads(raw)))
             except ValueError:
                 try:
-                    out.append((label, json.loads(html_mod.unescape(raw))))
+                    out.append((label, _fjson.loads(html_mod.unescape(raw))))
                 except ValueError:
                     pass
             continue
         if typ and "javascript" not in typ and typ != "module":
+            continue
+        if "=" not in body or ("window" not in body and "self" not in body and "globalThis" not in body):
             continue
         for a in _ASSIGN.finditer(body):
             if len(out) >= _MAX_BLOBS:
@@ -101,7 +104,7 @@ def blobs(html: str) -> list[tuple[str, Any]]:
             if isinstance(root, str):
                 # ``= JSON.parse("{\"a\":1}")`` or a state shipped as a string.
                 try:
-                    root = json.loads(root)
+                    root = _fjson.loads(root)
                 except ValueError:
                     continue
             if isinstance(root, (dict, list)) and root:
@@ -125,27 +128,33 @@ def _leaves(rec: dict) -> list[tuple[tuple[str, ...], Any]]:
         for path, node in queue:
             if isinstance(node, dict):
                 for k, v in node.items():
-                    if v is None or v == "" or str(k).startswith("__"):
+                    if v is None or v == "":
                         continue
-                    p = path + (_norm(k),)
+                    ks = k if isinstance(k, str) else str(k)
+                    if ks.startswith("__"):
+                        continue
+                    p = path + (_norm(ks),)
                     if isinstance(v, (dict, list)):
                         if len(p) < _MAX_DEPTH:
                             nxt.append((p, v))
-                    else:
+                    elif not (isinstance(v, str) and len(v) > 2048):
                         out.append((p, v))
             elif isinstance(node, list):
                 for v in node[:8]:
                     if isinstance(v, (dict, list)):
                         nxt.append((path, v))
-                    elif v not in (None, ""):
+                    elif v not in (None, "") and not (isinstance(v, str) and len(v) > 2048):
                         out.append((path, v))
         queue = nxt
     return out
 
 
 _B64 = re.compile(r"[A-Za-z0-9+/]{12,}={0,2}")
-_ID_KEYS = ("listingid", "zpid", "propertyid", "productid", "itemid", "sku", "asin", "offerid",
-            "roomid", "hotelid", "adid", "stockid", "mlsid", "vin", "listingkey", "id")
+_GLOBAL_ID_RE = re.compile(r"[A-Za-z_]\w*:([\w-]{1,64})")
+_NUM_STR_RE = re.compile(r"\s*\d[\d,]*(?:\.\d+)?\s*")
+_ISO3_RE = re.compile(r"[A-Za-z]{3}")
+_ID_KEYS = frozenset(("listingid", "zpid", "propertyid", "productid", "itemid", "sku", "asin", "offerid",
+                      "roomid", "hotelid", "adid", "stockid", "mlsid", "vin", "listingkey", "id"))
 _ID_PARENT = re.compile(r"listing|item|product|property|result|stay|home|room|node|offer|hotel|vehicle|ad$")
 _NAME_KEYS = frozenset(("name", "title", "headline", "displayname", "listingtitle", "productname",
                         "producttitle", "itemname", "itemtitle", "listingname", "heading"))
@@ -199,7 +208,7 @@ def _plain_id(v: Any) -> str:
             dec = base64.b64decode(s, validate=True).decode("ascii")
         except (binascii.Error, UnicodeDecodeError, ValueError):
             return s
-        m = re.fullmatch(r"[A-Za-z_]\w*:([\w-]{1,64})", dec)
+        m = _GLOBAL_ID_RE.fullmatch(dec)
         if m:
             return m.group(1)
     return s
@@ -210,12 +219,34 @@ def _number(v: Any) -> float | None:
         return None
     if isinstance(v, (int, float)):
         return float(v)
-    if isinstance(v, str) and re.fullmatch(r"\s*\d[\d,]*(?:\.\d+)?\s*", v):
+    if isinstance(v, str) and _NUM_STR_RE.fullmatch(v):
         try:
             return float(v.replace(",", ""))
         except ValueError:
             return None
     return None
+
+
+@lru_cache(maxsize=4096)
+def _kflags(k: str) -> int:
+    """Bitmask of regex classifications for a normalized JSON key name (cached
+    once per unique key instead of running 10 regexes per leaf x 50k leaves)."""
+    f = 0
+    if _NOT_ITEM.search(k):
+        f |= 1
+    if _PRICE_PART.search(k):
+        f |= 2
+    if _PRICE_NOT.search(k):
+        f |= 4
+    if _RATING_NOT.search(k):
+        f |= 8
+    if _REVIEWS_KEYS.search(k):
+        f |= 16
+    if _URL_KEY.search(k):
+        f |= 32
+    if _FACT_PATH_BAD.search(k):
+        f |= 64
+    return f
 
 
 def _count(s: str) -> int | None:
@@ -267,7 +298,7 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
         named = path[-1] in _NAME_KEYS or (len(path) > 1 and any(
             p in _NAME_KEYS or p.startswith(("name", "title")) for p in path[:-1])
             and path[-1] not in ("locale", "language", "lang"))
-        if not named or any(_NOT_ITEM.search(p) for p in path) or _ENUM.fullmatch(v.strip()):
+        if not named or any(_kflags(p) & 1 for p in path) or _ENUM.fullmatch(v.strip()):
             continue
         # A ``name`` is the item's own; a ``title`` beside it is often its
         # kind ("Bungalow in Chattanooga"), so a name outweighs a little length.
@@ -288,7 +319,7 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
     # price: the shallowest price-like leaf that is the asking price.
     cands = []
     for path, v in leaves:
-        if not any(_PRICE_PART.search(p) for p in path) or any(_PRICE_NOT.search(p) for p in path):
+        if not any(_kflags(p) & 2 for p in path) or any(_kflags(p) & 4 for p in path):
             continue
         if isinstance(v, str):
             if not _MONEY.match(v) or len(v) > 80:
@@ -321,7 +352,7 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
         cur = cur or next((c[3] for c in cands if c[3] and abs(c[2] - amount) < 0.005), "")
         if not cur:
             cur = next((str(v).upper() for path, v in leaves if "currency" in path[-1]
-                        and isinstance(v, str) and re.fullmatch(r"[A-Za-z]{3}", v)), "")
+                        and isinstance(v, str) and _ISO3_RE.fullmatch(v)), "")
         row["price"] = amount
         if cur:
             row["currency"] = cur
@@ -333,12 +364,12 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
         if "rating" in row and "reviews" in row:
             break
         joined = "".join(path)
-        if _REVIEWS_KEYS.search(path[-1]) and "reviews" not in row:
+        if (_kflags(path[-1]) & 16) and "reviews" not in row:
             n = _number(v)
             if n is not None and n >= 0:
                 row["reviews"] = int(n)
             continue
-        if not _RATING_PART.search(joined) or any(_RATING_NOT.search(p) for p in path):
+        if not _RATING_PART.search(joined) or any(_kflags(p) & 8 for p in path):
             continue
         if isinstance(v, str):
             m = _RATING_STR.match(v)
@@ -366,7 +397,7 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
             if "image" not in row and v.startswith("http") and not _TRACK.search(joined):
                 row["image"] = v
             continue
-        if not _URL_KEY.search(path[-1]) or _TRACK.search(joined) or len(v) > 600:
+        if not (_kflags(path[-1]) & 32) or _TRACK.search(joined) or len(v) > 600:
             continue
         links.append((0 if _DETAIL_HINT.search(joined) else 1, len(path), v))
     if links:
@@ -402,7 +433,7 @@ def row_from_record(rec: dict, page: str = "", *, loose: bool = False) -> dict |
             continue
         if k in _TEXT_FACTS and isinstance(v, str) and 2 <= len(v.strip()) <= 90 \
                 and not v.startswith(("http", "/", "#")) and not _ENUM.fullmatch(v.strip()) \
-                and not any(_FACT_PATH_BAD.search(p) for p in path):
+                and not any(_kflags(p) & 64 for p in path):
             facts.append(" ".join(v.split()))
     title_l = row["title"].lower()
     facts = [f for f in dict.fromkeys(facts) if f.lower() not in title_l and f != row.get("price_text")]

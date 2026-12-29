@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -51,7 +52,7 @@ MAX_RULES = 2000
 #: Maximum origins cached in memory per RobotsCache instance.
 MAX_ORIGINS = 4096
 
-_SAFE_PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/*$?=&+,;:@!'()")
+_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9\-._~/*$?=&+,;:@!'()]*$")
 
 
 @dataclass
@@ -82,7 +83,7 @@ def _canon(path: str) -> str:
     "Disallow: /admin" and "/caf\u00e9" past "Disallow: /caf%C3%A9". The glob
     metacharacters '*' and '$' are left alone so patterns still compile.
     """
-    if "%" not in path and path.isascii() and set(path) <= _SAFE_PATH_CHARS:
+    if "%" not in path and path.isascii() and _SAFE_PATH_RE.match(path) is not None:
         return path
     out: list[str] = []
     i = 0
@@ -221,7 +222,7 @@ def _group_for(groups: dict[str, _Group], agent: str) -> _Group | None:
 
 def _allowed(group: _Group | None, path: str) -> bool:
     """Longest matching rule wins; a tie goes to allow; no match allows."""
-    if group is None:
+    if group is None or not group.rules:
         return True
     path = _canon(path)
     for r in group.rules:

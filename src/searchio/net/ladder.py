@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import base64
+from functools import lru_cache
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict, deque
@@ -110,9 +111,12 @@ _RESCUE_REASONS = ("js_required", "empty_mount")
 _PDF_REASONS = ("not_html:application/pdf", "binary:application/pdf")
 
 
+@lru_cache(maxsize=512)
 def _header_charset(content_type: str) -> str | None:
     """The charset= parameter of a content-type value, lowercased."""
-    for part in (content_type or "").split(";")[1:]:
+    if not content_type or ("charset" not in content_type and "CHARSET" not in content_type and "charset" not in content_type.lower()):
+        return None
+    for part in content_type.split(";")[1:]:
         k, _, v = part.partition("=")
         if k.strip().lower() == "charset":
             return v.strip().strip('"').lower() or None
@@ -1236,6 +1240,7 @@ def _is_cert_failure(msg: str) -> bool:
     return any(m in low for m in _CERT_FAILURE_MARKERS)
 
 
+@lru_cache(maxsize=4096)
 def domain_of(url: str) -> str:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower().rstrip(".")
@@ -1304,13 +1309,25 @@ class Ladder:
         self._pool = ThreadPoolExecutor(
             max_workers=max(4, int(self.s.global_concurrency)), thread_name_prefix="searchio-blocking")
 
+        self._state_backend = None
+        sb_kind = str(getattr(self.s, "state_backend", "sqlite") or "sqlite").strip().lower()
+        if sb_kind != "sqlite":
+            from .state_backend import build_state_backend
+
+            self._state_backend = build_state_backend(
+                sb_kind,
+                url=str(getattr(self.s, "state_backend_url", "") or ""),
+                state_dir=self.s.state_dir,
+            )
+
         self.cache = Cache(
             self.s.cache_path(), self.s.cache_ttl_s, self.s.cache_enabled,
             compress=bool(getattr(self.s, "cache_compress", False)),
             purge_on_open=bool(getattr(self.s, "cache_purge_on_open", False)),
             max_mb=int(getattr(self.s, "cache_max_mb", 0) or 0),
+            backend=self._state_backend,
         )
-        self.profiles = DomainStore(self.s.profile_path())
+        self.profiles = DomainStore(self.s.profile_path(), backend=self._state_backend)
         self.clearance = ClearanceStore(
             self.s.clearance_path(), self.s.clearance_enabled, self.s.clearance_ttl_s,
             max_ttl_s=(int(getattr(self.s, "clearance_max_ttl_s", 0) or 0)
@@ -1716,7 +1733,9 @@ class Ladder:
             if callable(get_age):
                 cached_row = get_age(url, variant=variant, max_age=max_window)
                 if cached_row is not None and cached_row[1] <= self.cache.ttl_s:
-                    return FetchResult(**{**cached_row[0], "from_cache": True, "via": "cache"})
+                    out = FetchResult(**{**cached_row[0], "from_cache": True, "via": "cache"})
+                    out._classified_ok = True
+                    return out
                 if cached_row is not None and swr > 0 and cached_row[1] <= self.cache.ttl_s + swr:
                     stale = cached_row[0]
                 else:
@@ -1724,7 +1743,9 @@ class Ladder:
             else:
                 hit = self.cache.get(url, variant=variant)
                 if hit:
-                    return FetchResult(**{**hit, "from_cache": True, "via": "cache"})
+                    out = FetchResult(**{**hit, "from_cache": True, "via": "cache"})
+                    out._classified_ok = True
+                    return out
                 stale = (self.cache.get(url, variant=variant, stale_for=swr) if swr > 0 else None)
             if stale:
                 # Stale-while-revalidate (search fetches only): the
@@ -2264,12 +2285,14 @@ class Ladder:
                     etag=_header(headers, "etag"),
                     last_modified=_header(headers, "last-modified"),
                 )
+                out._classified_ok = True
                 # A jar ever attached means this body was read as a logged-in
                 # identity: private page, never shared-cache material (bug
                 # 138's shape, one tier up).
                 if use_cache and session is None:
                     self._cache_put(url, out.model_dump(exclude={"from_cache"}),
-                                    variant=self._cache_variant(rendered), tier=tier)
+                                    variant=self._cache_variant(rendered), tier=tier,
+                                    verified_clean=True)
                 return out
 
             escalations.append(f"tier{tier}:{verdict.reason}")
@@ -2685,6 +2708,12 @@ class Ladder:
         self.profiles.close()
         self.clearance.close()
         self.sessions.close()
+        if getattr(self, "_state_backend", None) is not None:
+            try:
+                self._state_backend.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._state_backend = None
 
     def _addrset_learn(self, url: str, res) -> None:
         """addrset_tier_memo: tally, per exact address set, hosts whose tier-0
@@ -2753,7 +2782,9 @@ class Ladder:
             return start
         return hint
 
-    def _cache_put(self, url: str, value, variant: str, tier: int) -> None:
+    def _cache_put(
+        self, url: str, value, variant: str, tier: int, *, verified_clean: bool = False
+    ) -> None:
         soft = BODY_SOFT_CAP.get()
         if soft is not None and soft[1]:
             return  # a soft-capped body is a partial page: never cached
@@ -2762,12 +2793,12 @@ class Ladder:
         runs on a worker thread instead of holding the loop while the
         other providers' responses wait to be handled."""
         if not getattr(self.s, "cache_write_behind", False):
-            self.cache.put(url, value, variant=variant, tier=tier)
+            self.cache.put(url, value, variant=variant, tier=tier, verified_clean=verified_clean)
             return
-        self.cache.stage_pending(url, value, variant=variant)
+        self.cache.stage_pending(url, value, variant=variant, verified_clean=verified_clean)
         writes = self.__dict__.setdefault("_writes", set())
         t = asyncio.ensure_future(
-            asyncio.to_thread(self.cache.put, url, value, variant, tier))
+            asyncio.to_thread(self.cache.put, url, value, variant, tier, verified_clean=verified_clean))
         writes.add(t)
         t.add_done_callback(writes.discard)
 
@@ -3227,11 +3258,14 @@ class Ladder:
                 escalations=esc,
                 rendered=True,
             )
+            if verdict.ok:
+                out._classified_ok = True
             if use_cache and verdict.ok:
                 # Thin fallbacks are not cached on the ordinary climb either;
                 # a warm identity must not turn a stub into a persistent page.
                 self._cache_put(url, out.model_dump(exclude={"from_cache"}),
-                                variant=self._cache_variant(rendered), tier=2)
+                                variant=self._cache_variant(rendered), tier=2,
+                                verified_clean=True)
             return out, False
         except SidecarUnavailable:
             outcome = "error"
@@ -3745,6 +3779,22 @@ class Ladder:
         The import is local so curl_cffi stays an optional dependency: without
         it the ladder simply skips this tier rather than failing to import.
         """
+        if (
+            getattr(self.s, "tier1_via_engine", False)
+            and session is None
+            and not getattr(self.s, "tier1_async", False)
+            and not getattr(self.s, "tier1_pool", False)
+            and self._primary_kind() == "engine"
+            and self.sidecar is not None
+            and self.sidecar.available
+        ):
+            try:
+                res = await self._tier2_via(self.sidecar, url)
+                self._bump("tier1_via_engine")
+                return res
+            except SidecarUnavailable:
+                pass  # engine binary missing/down: fall through cleanly to curl_cffi
+
         pre = getattr(self, "_preimport", None)
         if pre is not None:
             # Wait for the worker's import instead of running it here: on

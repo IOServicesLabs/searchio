@@ -70,25 +70,41 @@ def focus_passages(text: str, query: str, max_chars: int = 12_000) -> tuple[str,
     ``matched`` is 0 when no paragraph contains any term: the caller should
     fall back to a plain window rather than return nothing.
     """
+    import math
+    from .fuse import _fold_ascii
+
     terms = _terms(query)
     if not terms or not text:
         return "", 0
+    q_fold = " ".join(_fold_ascii(query).split())
     paras: list[tuple[int, str]] = []
     pos = 0
     for block in text.split("\n\n"):
         if block.strip():
             paras.append((pos, block))
         pos += len(block) + 2
-    scored: list[tuple[int, int, int]] = []  # (distinct, hits, index)
-    for i, (_off, block) in enumerate(paras):
-        low = block.lower()
-        hits = [low.count(t) for t in terms]
-        distinct = sum(1 for h in hits if h)
+    n_paras = len(paras)
+    if not n_paras:
+        return "", 0
+    lows = [_fold_ascii(b) for _off, b in paras]
+    df = {t: sum(1 for lo in lows if t in lo) for t in terms}
+    scored: list[tuple[float, int, int]] = []  # (idf_score, distinct, index)
+    for i, low in enumerate(lows):
+        distinct = 0
+        sc = 0.0
+        for t in terms:
+            c = low.count(t)
+            if c:
+                distinct += 1
+                idf = math.log(1.0 + (n_paras - df[t] + 0.5) / (df[t] + 0.5))
+                sc += idf * (1.0 + math.log(c))
         if distinct:
-            scored.append((distinct, sum(hits), i))
+            if len(terms) >= 2 and q_fold in low:
+                sc *= 1.35
+            scored.append((sc, distinct, i))
     if not scored:
         return "", 0
-    scored.sort(key=lambda s: (-s[0], -s[1], s[2]))
+    scored.sort(key=lambda s: (-s[1], -s[0], s[2]))
     keep: set[int] = set()
     used = 0
     for _d, _h, i in scored:
@@ -110,6 +126,9 @@ _SKIP_SCHEMES = ("javascript:", "mailto:", "tel:", "data:", "#", "blob:")
 _ASSET = re.compile(r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js|woff2?|ttf|mp4|mp3|zip)(?:$|\?)", re.I)
 
 
+_A_OPEN_RE = re.compile(r"<a\b", re.I)
+
+
 def page_links(html: str, base_url: str, limit: int = 40) -> list[dict[str, str]]:
     """Up to ``limit`` content links of a page as ``{"text", "url"}``.
 
@@ -118,7 +137,7 @@ def page_links(html: str, base_url: str, limit: int = 40) -> list[dict[str, str]
     left. Fragment-only, script and asset links are dropped, URLs are made
     absolute against the page's URL, and each target appears once.
     """
-    if not html or limit <= 0 or "<a" not in html.lower():
+    if not html or limit <= 0 or _A_OPEN_RE.search(html) is None:
         return []
     try:
         from selectolax.parser import HTMLParser
@@ -194,7 +213,7 @@ def _carry_query(url: str, target: str) -> str:
     """``target`` with ``url``'s query. A JSON-valued parameter that holds
     a ``pagination`` object (a query state) gets the page number the
     target's path names, so the two do not disagree."""
-    import json
+    from . import _fastjson as _fjson
     from urllib.parse import parse_qsl, urlencode
 
     m = _PAGE_PATH.search(urlsplit(target).path)
@@ -203,9 +222,9 @@ def _carry_query(url: str, target: str) -> str:
     for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
         if page and v[:1] == "{" and '"pagination"' in v:
             try:
-                blob = json.loads(v)
+                blob = _fjson.loads(v)
                 blob["pagination"] = {"currentPage": page}
-                v = json.dumps(blob, separators=(",", ":"))
+                v = _fjson.dumps(blob)
             except (ValueError, TypeError):
                 pass
         q.append((k, v))

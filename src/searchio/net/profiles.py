@@ -27,13 +27,16 @@ from ..models import DomainProfile
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS domains (
-    domain     TEXT PRIMARY KEY,
-    min_tier   INTEGER NOT NULL DEFAULT 0,
-    successes  INTEGER NOT NULL DEFAULT 0,
-    blocks     INTEGER NOT NULL DEFAULT 0,
-    vendor     TEXT NOT NULL DEFAULT '',
-    last_seen  REAL NOT NULL,
-    rps        REAL NOT NULL DEFAULT 0.75
+    domain         TEXT PRIMARY KEY,
+    min_tier       INTEGER NOT NULL DEFAULT 0,
+    successes      INTEGER NOT NULL DEFAULT 0,
+    blocks         INTEGER NOT NULL DEFAULT 0,
+    vendor         TEXT NOT NULL DEFAULT '',
+    last_seen      REAL NOT NULL,
+    rps            REAL NOT NULL DEFAULT 0.75,
+    item_fetches   INTEGER NOT NULL DEFAULT 0,
+    items_found    INTEGER NOT NULL DEFAULT 0,
+    store_platform TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS render_first (
     domain   TEXT PRIMARY KEY,
@@ -67,9 +70,10 @@ def _as_float(v, default: float) -> float:
 class DomainStore:
     """Persistent per-domain profiles."""
 
-    def __init__(self, path: Path, enabled: bool = True) -> None:
+    def __init__(self, path: Path, enabled: bool = True, *, backend: object | None = None) -> None:
         self.enabled = enabled
         self._db: sqlite3.Connection | None = None
+        self._backend = backend
         self._mem: dict[str, DomainProfile] = {}
         self._dirty: dict[str, DomainProfile] = {}
         self._dirty_ops: int = 0
@@ -82,11 +86,20 @@ class DomainStore:
         #: any try in the ladder, right after a successful fetch.
         self.errors = 0
         self.last_error = ""
-        if enabled:
+        if enabled and backend is None:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 db = connect_locked(str(path))  # serialized across threads (bug 154)
                 db.executescript(_SCHEMA)
+                for col_ddl in (
+                    "ALTER TABLE domains ADD COLUMN item_fetches INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE domains ADD COLUMN items_found INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE domains ADD COLUMN store_platform TEXT NOT NULL DEFAULT ''",
+                ):
+                    try:
+                        db.execute(col_ddl)
+                    except sqlite3.OperationalError:
+                        pass
                 db.execute("PRAGMA journal_mode=WAL")
                 db.commit()
                 self._db = db
@@ -103,11 +116,33 @@ class DomainStore:
         if domain in self._mem:
             return self._mem[domain]
         prof = DomainProfile(domain=domain)
-        if self._db:
+        if self._backend is not None:
+            try:
+                raw = self._backend.kv_get("domains", domain)
+                if raw:
+                    import json
+
+                    d = json.loads(raw.decode("utf-8"))
+                    prof = DomainProfile(
+                        domain=domain,
+                        min_tier=min(max(_as_int(d.get("min_tier"), 0), 0), 2),
+                        successes=max(_as_int(d.get("successes"), 0), 0),
+                        blocks=max(_as_int(d.get("blocks"), 0), 0),
+                        last_block_vendor=str(d.get("vendor") or ""),
+                        last_seen=_as_float(d.get("last_seen"), 0.0),
+                        rps=_as_float(d.get("rps"), 0.75),
+                        item_fetches=max(_as_int(d.get("item_fetches"), 0), 0),
+                        items_found=max(_as_int(d.get("items_found"), 0), 0),
+                        store_platform=str(d.get("store_platform") or ""),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc, "backend profile read served as fresh")
+        elif self._db:
             row = None
             try:
                 row = self._db.execute(
-                    "SELECT min_tier, successes, blocks, vendor, last_seen, rps "
+                    "SELECT min_tier, successes, blocks, vendor, last_seen, rps, "
+                    "item_fetches, items_found, store_platform "
                     "FROM domains WHERE domain = ?",
                     (domain,),
                 ).fetchone()
@@ -125,6 +160,9 @@ class DomainStore:
                     last_block_vendor=str(row[3] or ""),
                     last_seen=_as_float(row[4], 0.0),
                     rps=_as_float(row[5], 0.0),
+                    item_fetches=max(_as_int(row[6], 0), 0),
+                    items_found=max(_as_int(row[7], 0), 0),
+                    store_platform=str(row[8] or ""),
                 )
         if len(self._mem) >= 4096 and domain not in self._mem:
             self._mem.pop(next(iter(self._mem)))
@@ -132,25 +170,54 @@ class DomainStore:
         return prof
 
     def _flush_dirty(self) -> None:
-        if not self._dirty or not self._db:
-            self._dirty.clear()
+        if not self._dirty:
             self._dirty_ops = 0
             return
         batch = list(self._dirty.values())
         self._dirty.clear()
         self._dirty_ops = 0
+        if self._backend is not None:
+            for prof in batch:
+                self._backend_save(prof)
+            return
+        if not self._db:
+            return
         try:
+            rows = [
+                (prof.domain, prof.min_tier, prof.successes, prof.blocks,
+                 prof.last_block_vendor, prof.last_seen, prof.rps,
+                 prof.item_fetches, prof.items_found, prof.store_platform)
+                for prof in batch
+            ]
             with self._db.transaction():
-                for prof in batch:
-                    self._db.execute(
-                        "INSERT OR REPLACE INTO domains "
-                        "(domain, min_tier, successes, blocks, vendor, last_seen, rps) "
-                        "VALUES (?,?,?,?,?,?,?)",
-                        (prof.domain, prof.min_tier, prof.successes, prof.blocks,
-                         prof.last_block_vendor, prof.last_seen, prof.rps),
-                    )
+                self._db.executemany(
+                    "INSERT OR REPLACE INTO domains "
+                    "(domain, min_tier, successes, blocks, vendor, last_seen, rps, "
+                    "item_fetches, items_found, store_platform) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
         except sqlite3.Error as exc:
             self._fail(exc, "batched profile write dropped")
+
+    def _backend_save(self, prof: DomainProfile) -> None:
+        try:
+            from .. import _fastjson as _fjson
+
+            blob = _fjson.dumps_bytes({
+                "min_tier": prof.min_tier,
+                "successes": prof.successes,
+                "blocks": prof.blocks,
+                "vendor": prof.last_block_vendor,
+                "last_seen": prof.last_seen,
+                "rps": prof.rps,
+                "item_fetches": prof.item_fetches,
+                "items_found": prof.items_found,
+                "store_platform": prof.store_platform,
+            })
+            self._backend.kv_set("domains", prof.domain, blob)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc, "backend profile write dropped")
 
     def save(self, prof: DomainProfile) -> None:
         prof.last_seen = time.time()
@@ -158,14 +225,18 @@ class DomainStore:
             self._mem.pop(next(iter(self._mem)))
         self._mem[prof.domain] = prof
         self._dirty.pop(prof.domain, None)
+        if self._backend is not None:
+            self._backend_save(prof)
+            return
         if not self._db:
             return
         try:
             with self._db.transaction():
                 self._db.execute(
                     "INSERT OR REPLACE INTO domains "
-                    "(domain, min_tier, successes, blocks, vendor, last_seen, rps) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "(domain, min_tier, successes, blocks, vendor, last_seen, rps, "
+                    "item_fetches, items_found, store_platform) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         prof.domain,
                         prof.min_tier,
@@ -174,10 +245,33 @@ class DomainStore:
                         prof.last_block_vendor,
                         prof.last_seen,
                         prof.rps,
+                        prof.item_fetches,
+                        prof.items_found,
+                        prof.store_platform,
                     ),
                 )
         except sqlite3.Error as exc:
             self._fail(exc, "profile write dropped")
+
+    def record_item_yield(self, domain: str, found_count: int, *, platform: str = "") -> None:
+        """Record whether a shopping detail fetch on ``domain`` produced priced offers."""
+        if not domain:
+            return
+        p = self.get(domain)
+        p.item_fetches += 1
+        if found_count > 0:
+            p.items_found += 1
+        plat_changed = bool(platform and platform != p.store_platform)
+        if plat_changed:
+            p.store_platform = platform
+        if plat_changed or p.item_fetches <= 2:
+            self.save(p)
+        else:
+            p.last_seen = time.time()
+            self._dirty[domain] = p
+            self._dirty_ops += 1
+            if self._dirty_ops >= 16:
+                self._flush_dirty()
 
     def record_success(self, domain: str, tier: int) -> None:
         p = self.get(domain)

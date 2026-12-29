@@ -27,7 +27,8 @@ class TestToolSurface:
         # forms_enabled (tests/test_surfaces_warm_forms.py).
         tools = {t.name: t for t in await server.list_tools()}
         assert set(tools) == {
-            "search", "search_many", "read_many", "search_items", "search_local", "youtube_transcript",
+            "search", "search_and_read", "search_many", "read_many", "search_items",
+            "search_local", "youtube_transcript",
             "read_url", "research", "stats", "session_pool", "deep_search",
             "site_login",  # Site login
         }

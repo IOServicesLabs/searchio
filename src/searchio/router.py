@@ -20,6 +20,8 @@ a failed search.
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
+from functools import lru_cache
 import math
 import re
 import time
@@ -35,13 +37,8 @@ from .providers.base import Provider, ProviderContext
 from .providers.registry import Registry
 
 
+@lru_cache(maxsize=4096)
 def _host_of(url: str) -> str:
-    # urlsplit(url).hostname raises ValueError on a malformed URL (e.g.
-    # "http://[::1" -> "Invalid IPv6 URL"). A provider can return such a URL,
-    # and the domain post-filter runs this over every doc: an unguarded raise
-    # crashed the WHOLE fused query on one bad URL (bug 42). An unparseable
-    # host is simply "" -- not in any allow-list (so a garbage-URL doc drops
-    # out of a site: query) and not in any deny-list (so -site: keeps it).
     try:
         return urlsplit(url).hostname or ""
     except ValueError:
@@ -49,16 +46,15 @@ def _host_of(url: str) -> str:
 
 
 def _host_allowed(url: str, domains: list[str]) -> bool:
-    """Dot-boundary suffix match: ``www.epa.gov`` is inside ``epa.gov``.
-
-    Case-folded on both sides: urlsplit lowercases the host, but a domain
-    passed structurally (the tool's ``domains=`` param) is not (only inline
-    ``site:`` is, in engine._extract_operators), so a mixed-case
-    ``domains=["EPA.gov"]`` silently matched nothing -- a site-scoped query
-    returned empty (bug 43).
-    """
+    """Dot-boundary suffix match: ``www.epa.gov`` is inside ``epa.gov``."""
     host = _host_of(url)
-    return any(host == (dl := d.lower()) or host.endswith("." + dl) for d in domains)
+    if not host:
+        return False
+    for d in domains:
+        dl = d.lower()
+        if host == dl or host.endswith("." + dl):
+            return True
+    return False
 
 
 #: Freshness bounds in days, each +1 of slack for timezone edge dates.
@@ -66,24 +62,17 @@ _FRESH_DAYS = {"day": 2, "week": 8, "month": 32, "year": 367}
 
 
 def _drop_stale(docs: list[Doc], freshness: str) -> tuple[list[Doc], int]:
-    """Remove provably-stale docs for a freshness-bound query.
-
-    Only dated docs outside the bound are dropped -- an undated doc cannot be
-    proven stale, and dropping it would gut providers that never publish dates
-    (Wikipedia). DuckDuckGo's endpoints silently ignore their own date filter
-    (verified live: byte-identical SERP with and without df=w) and HN's
-    freshness handling is loose, so the bound is enforced HERE, after the
-    fan-out, same as the domain operators. bench/span.py tool.freshness_week
-    caught a 2025-03 doc in a week-bound query without it.
-    """
-    import datetime as dt
-
-    cutoff = dt.date.today() - dt.timedelta(days=_FRESH_DAYS[freshness])
+    """Remove provably-stale docs for a freshness-bound query."""
+    cutoff = _dt.date.today() - _dt.timedelta(days=_FRESH_DAYS[freshness])
     kept: list[Doc] = []
     dropped = 0
     for d in docs:
+        pub = d.published
+        if not pub:
+            kept.append(d)
+            continue
         try:
-            day = dt.date.fromisoformat(str(d.published)[:10])
+            day = _dt.date.fromisoformat(str(pub)[:10])
         except (ValueError, TypeError):
             kept.append(d)
             continue
@@ -96,24 +85,33 @@ def _drop_stale(docs: list[Doc], freshness: str) -> tuple[list[Doc], int]:
 #: How much a provider is trusted for a given intent, multiplying its RRF
 #: contribution and its selection score. Absent means 1.0.
 AFFINITY: dict[str, dict[str, float]] = {
-    "academic": {"openalex": 2.0, "arxiv": 1.8, "crossref": 1.6, "wikipedia": 1.2,
-                 "duckduckgo": 0.8, "bing": 0.6},
-    "code": {"github": 2.0, "stackexchange": 1.8, "hackernews": 1.2, "duckduckgo": 1.0},
-    "reference": {"wikipedia": 2.2, "duckduckgo": 1.0, "bing": 0.8},
-    "shopping": {"marketplace": 2.0, "sidecar_listings": 1.4, "yahoo": 1.1, "duckduckgo": 1.0, "bing": 0.7},
-    "forum": {"hackernews": 1.8, "stackexchange": 1.6, "duckduckgo": 1.0},
-    "news": {"duckduckgo": 1.2, "yahoo": 1.1, "bing": 1.0, "hackernews": 1.0},
-    "video": {"youtube": 2.2, "duckduckgo": 1.0, "bing": 0.8},
+    "academic": {"openalex": 2.0, "arxiv": 1.8, "crossref": 1.6, "pubmed": 1.5, "wikipedia": 1.2,
+                 "searxng": 1.3, "duckduckgo": 0.8, "brave_html": 0.8, "bing": 0.6},
+    "code": {"github": 2.0, "stackexchange": 1.8, "site_discovery": 1.4, "searxng": 1.3,
+             "hackernews": 1.2, "brave_html": 1.1, "duckduckgo": 1.0},
+    "reference": {"wikipedia": 2.2, "site_discovery": 1.4, "brave_html": 1.1,
+                  "duckduckgo": 1.0, "bing": 0.8},
+    "shopping": {"marketplace": 2.0, "sidecar_listings": 1.4, "searxng": 1.3,
+                 "brave_html": 1.15, "yahoo": 1.1, "duckduckgo": 1.0, "bing": 0.7},
+    "forum": {"hackernews": 1.8, "stackexchange": 1.6, "searxng": 1.2,
+              "brave_html": 1.05, "duckduckgo": 1.0},
+    "news": {"google_news": 1.6, "searxng": 1.4, "duckduckgo": 1.2, "brave_html": 1.15,
+             "yahoo": 1.1, "bing": 1.0, "hackernews": 1.0, "mojeek": 0.9},
+    "video": {"youtube": 2.2, "searxng": 1.2, "duckduckgo": 1.0, "bing": 0.8},
     "local": {"sidecar_listings": 1.6, "duckduckgo": 1.0},
-    "web": {"brave": 1.6, "serper": 1.6, "tavily": 1.5, "serpapi": 1.5,
-            "duckduckgo": 1.4, "yahoo": 1.25, "bing": 1.0, "wikipedia": 0.9},
+    "web": {"brave": 1.6, "serper": 1.6, "tavily": 1.5, "serpapi": 1.5, "searxng": 1.55,
+            "duckduckgo": 1.4, "yahoo": 1.35, "site_discovery": 1.3, "brave_html": 1.2,
+            "bing": 1.0, "mojeek": 0.95, "wikipedia": 0.9},
 }
 
 #: Extra trust for providers that can actually honor a freshness bound, when
 #: the query carries one. DuckDuckGo's no-JS endpoints ignore the date filter
 #: (verified live: byte-identical SERP with and without df=w), so treating
 #: every provider alike on a freshness query silently returns stale results.
-FRESH_AFFINITY = {"bing": 1.4, "hackernews": 1.6, "youtube": 1.4, "duckduckgo": 0.7}
+FRESH_AFFINITY = {
+    "google_news": 1.8, "bing": 1.4, "hackernews": 1.6, "youtube": 1.4,
+    "brave_html": 1.3, "searxng": 1.3, "duckduckgo": 0.7,
+}
 
 #: commerce_skip_reference: a query that is shopping for something. Strict on
 #: purpose -- "used" or "best" alone are as often about software as goods.
@@ -246,11 +244,16 @@ class Router:
     # ── selection ────────────────────────────────────────────────────────────
 
     #: General web providers, kept out of the specialist-only trap below.
-    GENERALISTS = ("brave", "serper", "tavily", "serpapi", "duckduckgo", "yahoo", "bing", "marginalia")
+    GENERALISTS = (
+        "brave", "serper", "tavily", "serpapi", "searxng",
+        "duckduckgo", "brave_html", "yahoo", "bing", "mojeek", "marginalia",
+    )
 
     def _ranked(self, q: Query, allow_expensive: bool) -> list[Provider]:
         """Every available provider for ``q``, best first."""
         candidates = self.registry.available(self.s, q.intent)
+        if not q.domains:
+            candidates = [p for p in candidates if p.name != "site_discovery"]
         if self.s.halfopen_single:
             candidates = [p for p in candidates if not p.health.probing]
         if not allow_expensive:
@@ -392,11 +395,14 @@ class Router:
     def _copy(res: RouteResult) -> RouteResult:
         """A result a second caller can mutate without touching the first's."""
         return replace(
-            res, docs=[d.model_copy(deep=True) for d in res.docs], used=list(res.used),
+            res,
+            docs=[d.model_copy(update={"meta": dict(d.meta)}) for d in res.docs],
+            used=list(res.used),
             failed=dict(res.failed), per_provider=dict(res.per_provider),
             filtered=dict(res.filtered), filtered_stale=dict(res.filtered_stale),
             skipped=dict(res.skipped), late=list(res.late),
-            provider_ms=dict(res.provider_ms))
+            provider_ms=dict(res.provider_ms),
+        )
 
     async def search(
         self, q: Query, *, fanout: int | None = None, allow_expensive: bool = False,
@@ -416,6 +422,12 @@ class Router:
                 hit = self._qstore.get(key)
                 if hit is not None:
                     self._qcache[key] = hit
+                    if self.s.qcache_k_superset:
+                        self._qk[key] = max(
+                            self._qk.get(key, 0),
+                            int(getattr(hit[1], "_k", 0) or 0),
+                            len(hit[1].docs),
+                        )
             now = time.monotonic()
             if hit is not None and not self._superset_ok(key, q):
                 hit = None
@@ -524,7 +536,7 @@ class Router:
         while len(self._qcache) > self.QCACHE_MAX:
             self._qcache.popitem(last=False)
         if self._qstore is not None:
-            self._qstore.put(key, entry)
+            self._qstore.put(key, entry, k=k or len(res.docs))
 
     async def _refresh(self, key: tuple, q: Query, fanout, allow_expensive: bool) -> None:
         """query_cache_swr_s: re-run a query served stale. An empty refresh
@@ -804,7 +816,15 @@ class Router:
             if q.freshness != "all":
                 w *= FRESH_AFFINITY.get(name, 1.0)
             weights[name] = w
-        docs = fuse(lists, weights=weights, limit=q.k)
+        use_hybrid = bool(getattr(self.s, "hybrid_rerank", True))
+        max_per_dom = 0 if q.domains else int(getattr(self.s, "max_per_domain", 0) or 0)
+        docs = fuse(
+            lists,
+            weights=weights,
+            limit=q.k,
+            query=q.text if use_hybrid else "",
+            max_per_domain=max_per_dom,
+        )
         if self.s.strip_result_trackers:
             for d in docs:
                 d.url = strip_trackers(d.url)

@@ -225,7 +225,7 @@ class Settings(BaseSettings):
     # matches "realtor.com"). Tenant-scoped fetches skip the opener: the
     # browser's cookie store is one per process (bug 136's rule), and an
     # operator-chosen routing table does not get to override tenant isolation.
-    rendered_first_domains: list[str] = ["realtor.com"]
+    rendered_first_domains: list[str] = []
 
     # ── Warm session pool (net/warmpool.py, net/warmer.py) ───────────────────
     # A pool of independent browser identities: each is its own persistent
@@ -410,6 +410,8 @@ class Settings(BaseSettings):
     deep_search_page_delay_s: float = 2.0
     deep_search_detail_delay_s: float = 1.5
     deep_search_detail_concurrency: int = 2
+    # Fetch deterministic multi-page deep_search batches in parallel (3-6x faster).
+    deep_search_parallel_pages: bool = True
     # Detail pages and the browser tier. auto: a page whose plain read shows
     # no price or availability is read once more in the browser (a price
     # panel built by script). always | never. Needs max_tier 2.
@@ -462,6 +464,10 @@ class Settings(BaseSettings):
     # (Windows access violation, Linux SIGSEGV in socket_callback/process_data).
     # Opt back in only where cancellation is drained before session close.
     tier1_async: bool = False
+    # When the Rust se-serve engine is configured as the primary sidecar
+    # (sidecar_engine=True), route Tier-1 BoringSSL HTTP through se-serve's
+    # pooled HTTP/2 client instead of one-shot curl_cffi threadpool requests.
+    tier1_via_engine: bool = False
     # Checked DNS answers reused per Ladder instance for this long; 0 = resolve every dial.
     dns_cache_ttl_s: float = 60.0
     # Enterprise SSRF/egress control: True keeps loopback/RFC1918 allowed for
@@ -474,9 +480,15 @@ class Settings(BaseSettings):
     singleflight: bool = True
     # Fused results for an identical query reused for this long, in memory.
     query_cache_ttl_s: float = 300.0
+    # Item-level cache TTL/SWR, quorum grace, detail soft-cap, and snippet fallback.
+    items_cache_ttl_s: float = 300.0
+    items_cache_swr_s: float = 600.0
+    items_quorum_grace_s: float = 0.7
+    items_detail_soft_cap_kb: int = 1024
+    items_snippet_fallback: bool = False
     # SQLite stores commit with synchronous=NORMAL (WAL keeps it durable
     # against a crash of the process; only an OS crash can drop the tail).
-    sqlite_fast: bool = False
+    sqlite_fast: bool = True
     # A provider whose first endpoint drew an anti-bot wall does not try its
     # sibling endpoints (DDG html->lite share one IP reputation; measured:
     # the lite attempt drew the same anomaly modal every time, ~3 s later).
@@ -486,7 +498,7 @@ class Settings(BaseSettings):
     fast_trip_on_block: bool = True
     # Bing: once the HTML fallback has been degraded the last 3 times RSS
     # was, skip it after a degraded RSS (re-probed 1 time in 8).
-    degraded_skip: bool = False
+    degraded_skip: bool = True
     # Per-provider timeout from its own latency (3x EMA + 1 s, floor 2 s,
     # ceiling provider_timeout_s) once it has a few calls of history.
     adaptive_timeout: bool = False
@@ -510,7 +522,7 @@ class Settings(BaseSettings):
     # Provider health (breakers, latency/success EMAs) persisted in the state
     # dir: a CLI run starts knowing DDG walled this egress 30 s ago, instead of
     # re-learning it with a multi-second refusal.
-    persist_health: bool = False
+    persist_health: bool = True
     # Query-cache / singleflight keys fold case and whitespace, so "Rust
     # async" and "rust  async" share one answer.
     normalize_query_keys: bool = True
@@ -539,8 +551,7 @@ class Settings(BaseSettings):
     # SERP bodies over 20 KB parse on a worker thread instead of the loop.
     parse_offloop: bool = True
     # Cache writes run on a worker thread instead of committing on the
-    # event loop inside the fetch (opt-in for high-QPS servers; read-your-own-writes
-    # staged via Cache.stage_pending).
+    # event loop inside the fetch (read-your-own-writes staged via Cache.stage_pending).
     cache_write_behind: bool = False
     # After a search, fetch the top-k result pages in the background so the
     # read that usually follows is a cache hit (A/B, 2 s think time: read
@@ -549,7 +560,7 @@ class Settings(BaseSettings):
     # Per-host limiter rates persisted (state_dir/rates.sqlite), so a new
     # process starts a host that just walled the last one at its learned
     # pace instead of a full burst at the default.
-    persist_rates: bool = False
+    persist_rates: bool = True
     # Run the CLI's event loop on winloop (Windows) / uvloop when installed.
     fast_loop: bool = False
     # Batch 5.
@@ -566,7 +577,7 @@ class Settings(BaseSettings):
     # fresh state dir (a container without a volume) does not spend its
     # first DDG request on a wall -- and the post-wall limiter wait that
     # then fails the tier-1 retry Throttled under serp_max_wait_s.
-    serp_tier_hints: bool = False
+    serp_tier_hints: bool = True
     # Breaker cooldown starts here and doubles on each re-trip up to the
     # 120 s ceiling (0 = the fixed 120 s): a transient DDG wall returns to
     # the fan-out in seconds, not minutes.
@@ -593,7 +604,27 @@ class Settings(BaseSettings):
     # Seed the per-host limiter with each API's documented rate instead of
     # the generic 0.75 rps / burst 3 (faster for Wikipedia, OpenAlex, HN;
     # slower for arXiv's 1-per-3 s and GitHub search's 10/min).
-    api_rate_table: bool = False
+    api_rate_table: bool = True
+    # Independent keyless search providers & direct site discovery.
+    brave_html_enabled: bool = True
+    mojeek_enabled: bool = True
+    direct_site_discovery: bool = True
+    # Optional comma-separated self-hosted / federated SearXNG base URLs.
+    searxng_urls: str = ""
+    # Hybrid BM25F + RRF reranking and unscoped per-domain diversity cap.
+    hybrid_rerank: bool = True
+    max_per_domain: int = 3
+    # Auto-classify default intent="web" queries into specialist intents when True;
+    # explicit intent="auto" always auto-classifies regardless of this flag.
+    auto_intent: bool = False
+    # Decompose comparative ("X vs Y") queries into parallel sub-queries.
+    query_decompose: bool = True
+    # Distill/relax long or over-constrained queries if verbatim search is thin.
+    query_distill_fallback: bool = True
+    # Fast C-speed selectolax semantic-article markdown path before trafilatura.
+    fast_markdown: bool = True
+    # Zero-block archival read fallback (Wayback Machine) when all tiers are blocked.
+    archive_fallback: bool = False
     # Serve an expired query-cache entry this many seconds past its TTL and
     # refresh it in the background (0 = off).
     query_cache_swr_s: float = 600.0
@@ -645,10 +676,10 @@ class Settings(BaseSettings):
     read_many_concurrency: int = 4
     # Start the prefetch from the first generalist to answer, not after the
     # fan-out's deadline.
-    prefetch_early: bool = False
+    prefetch_early: bool = True
     # Persist stated rate-limit holds of 60 s or more (state_dir/holds.sqlite)
     # so a new process skips a provider whose quota is spent until its reset.
-    persist_holds: bool = False
+    persist_holds: bool = True
     # Skip speculative prefetch while the measured link throughput is below
     # this many KB/s (0 = always prefetch).
     prefetch_min_kbps: float = 0.0
@@ -693,7 +724,7 @@ class Settings(BaseSettings):
     specialist_k_ratio: float = 0.0
     # The query cache ignores k: a cached answer fused for k >= the ask's k
     # answers it (its first k).
-    qcache_k_superset: bool = False
+    qcache_k_superset: bool = True
     # With lean_api_fields: leave Crossref unselected (its select= answers slower).
     lean_skip_crossref: bool = False
     # Longest gap allowed between body chunks at tier 0 (0 = the tier timeout).
@@ -729,6 +760,7 @@ class Settings(BaseSettings):
     lean_read_crates: bool = True  # b10 WIN (#86)
     # npmjs.com package page (403s tier 0) -> unpkg README (3 KB).
     lean_read_npm: bool = True  # b13 WIN (#87)
+    lean_read_pypi: bool = True  # PyPI project page (~120 KB) -> JSON API (~6 KB)
     # GitHub issue/PR page (300 KB) -> issues API + comments (2 x ~2 KB).
     lean_read_github_issue: bool = True  # b10 WIN (#89)
     # RFC HTML (1.2 MB decoded) -> rfc-editor plain text (0.5 MB, no extraction).
@@ -979,16 +1011,13 @@ class Settings(BaseSettings):
     clearance_capture_bg: bool = True
     #: #190 A host whose profile opens at the browser starts at tier 1 instead
     #: while a fresh challenge cookie is banked for it.
-    #: UNMEASURED: unit-pinned only; needs the live walled-host leg. Off.
     clearance_start_tier: bool = False
     #: #190b Tier 0 (httpx TLS under a Chrome UA) never replays a challenge
     #: cookie, so its 403 cannot discredit a clearance tier 1 would have used.
-    #: UNMEASURED: unit-pinned only; needs the live walled-host leg. Off.
     clearance_skip_tier0: bool = False
     #: #191 A banked row lives until its challenge cookie's own expiry (capped
     #: by clearance_max_ttl_s) instead of the flat clearance_ttl_s.
-    #: UNMEASURED: unit-pinned only; needs a 60-min replay on walled hosts. Off.
-    clearance_cookie_expiry: bool = False
+    clearance_cookie_expiry: bool = True
     clearance_max_ttl_s: int = 86400
     #: #192 A challenge cookie scoped to a parent domain is also found for the
     #: parent's other subdomains.
@@ -1242,6 +1271,12 @@ class Settings(BaseSettings):
     llm_provider: str = "anthropic"
     anthropic_api_key: str = Field("", repr=False, exclude=True)
     model: str = "claude-opus-5"
+    # Optional cheaper/faster model for parallel swarm workers (empty = inherit model).
+    worker_model: str = ""
+    # Fast pre-plan recon search so the planner sees live terminology before planning.
+    swarm_recon: bool = False
+    # Stream final synthesis tokens as `synth_delta` progress events when supported.
+    swarm_stream_synth: bool = True
     deepseek_api_key: str = Field("", repr=False, exclude=True)
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-pro"

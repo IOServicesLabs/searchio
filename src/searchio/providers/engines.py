@@ -35,7 +35,13 @@ _WS = re.compile(r"\s+")
 
 
 def _clean(s: str) -> str:
-    return _WS.sub(" ", unescape(_TAGS.sub(" ", s or ""))).strip()
+    if not s:
+        return ""
+    if "<" in s:
+        s = _TAGS.sub(" ", s)
+    if "&" in s:
+        s = unescape(s)
+    return _WS.sub(" ", s).strip()
 
 
 def _unwrap_ddg(href: str) -> str:
@@ -147,33 +153,36 @@ def _is_self_redirect(url: str) -> bool:
         return False
     host_path = url.split("://", 1)[1]
     host, _, path = host_path.partition("/")
-    # Case-fold the path too and drop an explicit port: DuckDuckGo.com/Y.js
-    # and duckduckgo.com:443/y.js slipped past a guard that only lower-cased
-    # the host (iteration 37 hardening -- providers do not emit these today,
-    # and bug 17's class is exactly provider shape drift).
     host = host.lower().split(":", 1)[0]
-    # Percent-decode before matching (iteration 55 rider): /ck%2Fa is the
-    # same hop as /ck/a to the server, and slipped past the marker check.
-    path = "/" + urllib.parse.unquote(path).lower()
+    matched_markers = None
     for own, markers in _SELF_REDIRECTS.items():
         if host == own or host.endswith("." + own):
-            return any(m in path for m in markers)
-    return False
+            matched_markers = markers
+            break
+    if matched_markers is None:
+        return False
+    path = "/" + (urllib.parse.unquote(path) if "%" in path else path).lower()
+    return any(m in path for m in matched_markers)
+
+
+_HTML_PARSER_CLS: Any = None
 
 
 def _tree(html: str):
-    """Parse to a DOM, or None if selectolax is unavailable.
-
-    Regex over SERP markup works right up until the engine ships a layout
-    variant, and then it silently returns the wrong links rather than none --
-    the failure mode that is hardest to notice. A real parser makes the
-    selectors say what they mean, so the regex paths below survive only as a
-    fallback for when the optional dependency is missing.
-    """
+    """Parse to a DOM, or None if selectolax is unavailable."""
+    global _HTML_PARSER_CLS
+    cls = _HTML_PARSER_CLS
+    if cls is None:
+        try:
+            from selectolax.parser import HTMLParser
+            _HTML_PARSER_CLS = cls = HTMLParser
+        except Exception:
+            _HTML_PARSER_CLS = False
+            return None
+    elif cls is False:
+        return None
     try:
-        from selectolax.parser import HTMLParser
-
-        return HTMLParser(html)
+        return cls(html)
     except Exception:
         return None
 
@@ -618,6 +627,16 @@ class DuckDuckGo(Provider):
         ("https://lite.duckduckgo.com/lite/?q={q}", parse_ddg_lite),
     )
 
+    def warm_origins(self) -> tuple[str, ...]:
+        origins: list[str] = []
+        for tmpl, _p in self.ENDPOINTS:
+            parts = urllib.parse.urlsplit(tmpl)
+            if parts.scheme and parts.netloc:
+                o = f"{parts.scheme}://{parts.netloc}"
+                if o not in origins:
+                    origins.append(o)
+        return tuple(origins)
+
     def __init__(self) -> None:
         super().__init__()
         self._order = _EndpointOrder()
@@ -639,10 +658,7 @@ class DuckDuckGo(Provider):
         if len(region) == 2 and region.isalpha() and language:
             market = f"{'uk' if region == 'gb' else region}-{language}"
 
-        merged: list[Doc] = []
-        seen: set[str] = set()
-        all_errors: list[str] = []
-        for dom_chunk in chunks:
+        async def _run_chunk(dom_chunk: list[str]) -> tuple[list[Doc] | None, list[str]]:
             query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
 
             def attempt(tmpl, parser, query=query):
@@ -672,20 +688,36 @@ class DuckDuckGo(Provider):
 
             makers = [attempt(t, p) for t, p in self.ENDPOINTS]
             idx = self._order.order(len(makers), getattr(s, "endpoint_learning", False))
-            docs, errors = await run_hedged(
+            return await run_hedged(
                 self._order.wrap(idx, makers), getattr(s, "hedge_ms", 0), stop)
-            if docs is not None:
-                for d in docs:
-                    if d.url not in seen:
-                        seen.add(d.url)
-                        d.rank = len(merged)
-                        merged.append(d)
-                if len(merged) >= q.k:
-                    break
-            else:
-                all_errors.extend(errors)
-                if errors and any(_is_wall(e) for e in errors):
-                    break
+
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        all_errors: list[str] = []
+        first_docs, first_errors = await _run_chunk(chunks[0])
+        if first_docs is not None:
+            for d in first_docs:
+                if d.url not in seen:
+                    seen.add(d.url)
+                    d.rank = len(merged)
+                    merged.append(d)
+        else:
+            all_errors.extend(first_errors)
+        # Probe chunk 0 first: stop immediately if walled rather than hammering
+        # every remaining chunk into the same block; fan out chunks 1..N in
+        # parallel when healthy and more docs are still needed.
+        first_walled = first_docs is None and bool(first_errors) and all(_is_wall(e) for e in first_errors)
+        if not first_walled and len(merged) < q.k and len(chunks) > 1:
+            rest = await asyncio.gather(*(_run_chunk(c) for c in chunks[1:]))
+            for docs, errors in rest:
+                if docs is not None:
+                    for d in docs:
+                        if d.url not in seen:
+                            seen.add(d.url)
+                            d.rank = len(merged)
+                            merged.append(d)
+                else:
+                    all_errors.extend(errors)
         if merged:
             return merged[: q.k]
         raise ProviderError(self.name, "; ".join(all_errors) or "no results",
@@ -808,6 +840,9 @@ class Bing(Provider):
     name = "bing"
     caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
     primary_domain = "bing.com"
+
+    def warm_origins(self) -> tuple[str, ...]:
+        return ("https://www.bing.com",)
     #: degraded_skip re-asks the HTML SERP one time in this many.
     PROBE_ODDS = 8
 
@@ -850,12 +885,7 @@ class Bing(Provider):
                     and not any(self._html_after_degraded)
                     and random.randrange(self.PROBE_ODDS) != 0)
 
-        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=4)
-        merged: list[Doc] = []
-        seen: set[str] = set()
-        all_errors: list[str] = []
-
-        for dom_chunk in chunks:
+        async def _run_chunk(dom_chunk: list[str]) -> tuple[list[Doc] | None, list[str]]:
             text = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
             rss = (f"https://www.bing.com/search?q={text}&format=rss"
                    f"&count={max(q.k, 10)}{loc}", parse_bing_rss, None)
@@ -869,23 +899,11 @@ class Bing(Provider):
                     except Blocked as exc:
                         return None, f"blocked({exc.vendor})"
                     except SearchioError as exc:
-                        # Any fetch failure -- a transient reset/timeout, a
-                        # refusal -- is this ATTEMPT failing, not Bing failing
-                        # (bug 172): the RSS->HTML ladder exists so a flaky RSS
-                        # fetch falls back to the HTML SERP. Only Blocked was
-                        # caught before, so a common transient RSS error skipped
-                        # the fallback and failed the provider outright. The
-                        # parse call stays OUTSIDE the try, so a parser
-                        # regression still surfaces.
                         return None, f"{type(exc).__name__}: {str(exc)[:60]}"
                     rows = await _parse(ctx, parser, res.body, q.k)
                     if not rows:
                         return None, "no_results"
                     if looks_degraded(q.text, rows):
-                        # Not an error we can retry around -- the engine is
-                        # brushing this client off. Report it so the router opens
-                        # the breaker and the fan-out leans on providers that are
-                        # still answering honestly.
                         return None, "degraded_results"
                     return [
                         Doc(url=u, title=t, snippet=s, source=self.name, rank=i,
@@ -900,20 +918,35 @@ class Bing(Provider):
                 self._order.wrap(idx, makers), getattr(s, "hedge_ms", 0), stop)
             if (not html_first and idx[0] == 0 and errors[:1] == ["degraded_results"]
                     and (docs is not None or len(errors) > 1)):
-                # The HTML fallback ran after a degraded RSS: remember how it did.
                 self._html_after_degraded.append(docs is not None)
-            if docs is not None:
-                for d in docs:
-                    if d.url not in seen:
-                        seen.add(d.url)
-                        d.rank = len(merged)
-                        merged.append(d)
-                if len(merged) >= q.k:
-                    break
-            else:
-                all_errors.extend(errors)
-                if errors and (any(_is_wall(e) for e in errors) or all(e == "degraded_results" for e in errors)):
-                    break
+            return docs, errors
+
+        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=4)
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        all_errors: list[str] = []
+
+        first_docs, first_errors = await _run_chunk(chunks[0])
+        if first_docs is not None:
+            for d in first_docs:
+                if d.url not in seen:
+                    seen.add(d.url)
+                    d.rank = len(merged)
+                    merged.append(d)
+        else:
+            all_errors.extend(first_errors)
+        first_walled = first_docs is None and bool(first_errors) and all(_is_wall(e) for e in first_errors)
+        if not first_walled and len(merged) < q.k and len(chunks) > 1:
+            rest = await asyncio.gather(*(_run_chunk(c) for c in chunks[1:]))
+            for docs, errors in rest:
+                if docs is not None:
+                    for d in docs:
+                        if d.url not in seen:
+                            seen.add(d.url)
+                            d.rank = len(merged)
+                            merged.append(d)
+                else:
+                    all_errors.extend(errors)
 
         if merged:
             return merged[: q.k]
@@ -960,6 +993,9 @@ class Yahoo(Provider):
     name = "yahoo"
     caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
     primary_domain = "search.yahoo.com"
+
+    def warm_origins(self) -> tuple[str, ...]:
+        return ("https://ca.search.yahoo.com",)
     MAX_SITE_OPERATORS = 6
 
     async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
@@ -975,43 +1011,251 @@ class Yahoo(Provider):
         seen: set[str] = set()
         errors: list[str] = []
 
+        async def _run_yahoo_chunk(dom_chunk: list[str]) -> tuple[list[tuple[str, str, str, str]] | None, str]:
+            query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
+            url = f"https://{host}/search?p={query}"
+            if btf:
+                url += f"&btf={btf}"
+            try:
+                if use_force_t1:
+                    res = await ctx.ladder.fetch(url, max_tier=1, force_tier=1)
+                else:
+                    res = await ctx.ladder.fetch(url, max_tier=1)
+            except Blocked as exc:
+                return None, f"{host}: blocked({exc.vendor})"
+            except Exception as exc:
+                return None, f"{type(exc).__name__}: {str(exc)[:60]}"
+            rows = await _parse(ctx, parse_yahoo, res.body, q.k)
+            if rows and looks_degraded(q.text, rows):
+                return None, "degraded_results"
+            if rows:
+                return rows, ""
+            return None, "no_results"
+
         tok = _FORCED_PERSONA.set("safari-mac")
         try:
-            for dom_chunk in chunks:
-                query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
-                url = f"https://{host}/search?p={query}"
-                if btf:
-                    url += f"&btf={btf}"
-                try:
-                    if use_force_t1:
-                        res = await ctx.ladder.fetch(url, max_tier=1, force_tier=1)
-                    else:
-                        res = await ctx.ladder.fetch(url, max_tier=1)
-                except Blocked as exc:
-                    errors.append(f"{host}: blocked({exc.vendor})")
-                    break
-                except Exception as exc:
-                    errors.append(f"{type(exc).__name__}: {str(exc)[:60]}")
-                    continue
-                rows = await _parse(ctx, parse_yahoo, res.body, q.k)
-                if rows and looks_degraded(q.text, rows):
-                    errors.append("degraded_results")
-                    continue
-                if rows:
-                    for u, t, sn, pub in rows:
-                        if u not in seen:
-                            seen.add(u)
-                            merged.append(
-                                Doc(url=u, title=t, snippet=sn, source=self.name,
-                                    rank=len(merged), published=pub or None)
-                            )
-                    if len(merged) >= q.k:
-                        break
-                else:
-                    errors.append("no_results")
+            first_rows, first_err = await _run_yahoo_chunk(chunks[0])
+            if first_rows:
+                for u, t, sn, pub in first_rows:
+                    if u not in seen:
+                        seen.add(u)
+                        merged.append(
+                            Doc(url=u, title=t, snippet=sn, source=self.name,
+                                rank=len(merged), published=pub or None)
+                        )
+            elif first_err:
+                errors.append(first_err)
+            first_walled = not first_rows and bool(first_err) and _is_wall(first_err)
+            if not first_walled and len(merged) < q.k and len(chunks) > 1:
+                rest = await asyncio.gather(*(_run_yahoo_chunk(c) for c in chunks[1:]))
+                for rows, err in rest:
+                    if rows:
+                        for u, t, sn, pub in rows:
+                            if u not in seen:
+                                seen.add(u)
+                                merged.append(
+                                    Doc(url=u, title=t, snippet=sn, source=self.name,
+                                        rank=len(merged), published=pub or None)
+                                )
+                    elif err:
+                        errors.append(err)
         finally:
             _FORCED_PERSONA.reset(tok)
 
+        if merged:
+            return merged[: q.k]
+        raise ProviderError(
+            self.name,
+            "; ".join(errors) or "no results",
+            walled=bool(errors) and all(_is_wall(e) for e in errors),
+        )
+
+
+def parse_brave_html(html: str, limit: int) -> list[tuple[str, str, str, str]]:
+    """Parse Brave Search's organic HTML results (independent 30B+ web index)."""
+    tree = _tree(html)
+    if tree is None:
+        return []
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    blocks = tree.css("div.snippet[data-type='web']") or tree.css("div[data-type='web']")
+    for blk in blocks:
+        a = (
+            blk.css_first("a.heading-serpresult")
+            or blk.css_first("a.l1")
+            or blk.css_first("a[href^='http']")
+        )
+        if a is None:
+            continue
+        url = unescape((a.attributes.get("href") or "").strip())
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host == "search.brave.com" or host.endswith(".brave.com"):
+            continue
+        seen.add(url)
+        title_node = blk.css_first(".title") or blk.css_first(".snippet-title") or a
+        title = _clean(title_node.text())
+        desc_node = (
+            blk.css_first(".snippet-description")
+            or blk.css_first(".snippet-content")
+            or blk.css_first("p")
+        )
+        snippet = _clean(desc_node.text())[:300] if desc_node is not None else ""
+        if title:
+            out.append((url, title, snippet, ""))
+        if len(out) >= limit:
+            break
+    return out
+
+
+_BRAVE_FRESH = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
+
+
+class BraveHTML(Provider):
+    """Keyless Brave Search HTML: an independent non-Bing web index."""
+
+    name = "brave_html"
+    caps = frozenset({Capability.WEB, Capability.NEWS, Capability.SHOPPING})
+    primary_domain = "search.brave.com"
+    MAX_SITE_OPERATORS = 4
+
+    def configured(self, settings) -> bool:
+        return bool(getattr(settings, "brave_html_enabled", True)) and not bool(
+            getattr(settings, "brave_key", "")
+        )
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        tf = _BRAVE_FRESH.get(q.freshness, "")
+        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=3)
+        s = getattr(ctx, "settings", None)
+        use_t1 = getattr(s, "max_tier", 1) >= 1
+
+        async def _run_chunk(dom_chunk: list[str]) -> tuple[list[tuple[str, str, str, str]] | None, str]:
+            query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
+            url = f"https://search.brave.com/search?q={query}&source=web"
+            if tf:
+                url += f"&tf={tf}"
+            try:
+                res = await ctx.ladder.fetch(url, max_tier=1, force_tier=1 if use_t1 else None)
+            except Blocked as exc:
+                return None, f"search.brave.com: blocked({exc.vendor})"
+            except Exception as exc:
+                return None, f"{type(exc).__name__}: {str(exc)[:60]}"
+            rows = await _parse(ctx, parse_brave_html, res.body, q.k)
+            if rows and looks_degraded(q.text, rows):
+                return None, "degraded_results"
+            if rows:
+                return rows, ""
+            return None, "no_results"
+
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        errors: list[str] = []
+        chunk_results = (
+            await asyncio.gather(*(_run_chunk(c) for c in chunks))
+            if len(chunks) > 1
+            else [await _run_chunk(chunks[0])]
+        )
+        for rows, err in chunk_results:
+            if rows:
+                for u, t, sn, pub in rows:
+                    if u not in seen:
+                        seen.add(u)
+                        merged.append(
+                            Doc(url=u, title=t, snippet=sn, source=self.name,
+                                rank=len(merged), published=pub or None)
+                        )
+            elif err:
+                errors.append(err)
+        if merged:
+            return merged[: q.k]
+        raise ProviderError(
+            self.name,
+            "; ".join(errors) or "no results",
+            walled=bool(errors) and all(_is_wall(e) for e in errors),
+        )
+
+
+def parse_mojeek(html: str, limit: int) -> list[tuple[str, str, str, str]]:
+    """Parse Mojeek's independent crawler HTML SERP."""
+    tree = _tree(html)
+    if tree is None:
+        return []
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for li in tree.css("ul.results-standard > li") or tree.css("ul.results-standard li"):
+        a = li.css_first("a.title") or li.css_first("h2 a") or li.css_first("a[href^='http']")
+        if a is None:
+            continue
+        url = unescape((a.attributes.get("href") or "").strip())
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host == "mojeek.com" or host.endswith(".mojeek.com"):
+            continue
+        seen.add(url)
+        desc = li.css_first("p.s") or li.css_first("p")
+        out.append((
+            url,
+            _clean(a.text()),
+            _clean(desc.text())[:300] if desc is not None else "",
+            "",
+        ))
+        if len(out) >= limit:
+            break
+    return out
+
+
+class Mojeek(Provider):
+    """Mojeek: independent keyless web crawler/index (datacenter-friendly)."""
+
+    name = "mojeek"
+    caps = frozenset({Capability.WEB, Capability.NEWS})
+    primary_domain = "www.mojeek.com"
+    MAX_SITE_OPERATORS = 4
+
+    def configured(self, settings) -> bool:
+        return bool(getattr(settings, "mojeek_enabled", True))
+
+    async def search(self, q: Query, ctx: ProviderContext) -> list[Doc]:
+        chunks = _domain_chunks(q.domains, self.MAX_SITE_OPERATORS, max_chunks=2)
+
+        async def _run_chunk(dom_chunk: list[str]) -> tuple[list[tuple[str, str, str, str]] | None, str]:
+            query = urllib.parse.quote_plus(_apply_operators(q, domains=dom_chunk))
+            url = f"https://www.mojeek.com/search?q={query}"
+            try:
+                res = await ctx.ladder.fetch(url, max_tier=1)
+            except Blocked as exc:
+                return None, f"mojeek.com: blocked({exc.vendor})"
+            except Exception as exc:
+                return None, f"{type(exc).__name__}: {str(exc)[:60]}"
+            rows = await _parse(ctx, parse_mojeek, res.body, q.k)
+            if rows and looks_degraded(q.text, rows):
+                return None, "degraded_results"
+            if rows:
+                return rows, ""
+            return None, "no_results"
+
+        merged: list[Doc] = []
+        seen: set[str] = set()
+        errors: list[str] = []
+        chunk_results = (
+            await asyncio.gather(*(_run_chunk(c) for c in chunks))
+            if len(chunks) > 1
+            else [await _run_chunk(chunks[0])]
+        )
+        for rows, err in chunk_results:
+            if rows:
+                for u, t, sn, pub in rows:
+                    if u not in seen:
+                        seen.add(u)
+                        merged.append(
+                            Doc(url=u, title=t, snippet=sn, source=self.name,
+                                rank=len(merged), published=pub or None)
+                        )
+            elif err:
+                errors.append(err)
         if merged:
             return merged[: q.k]
         raise ProviderError(

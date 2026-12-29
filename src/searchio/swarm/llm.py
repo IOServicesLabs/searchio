@@ -25,6 +25,7 @@ from typing import Any
 
 import httpx
 
+from .. import _fastjson as _fjson
 from ..errors import ConfigError, ProviderError
 
 
@@ -113,7 +114,7 @@ def _to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
                         {
                             "id": bid,
                             "type": "function",
-                            "function": {"name": name, "arguments": json.dumps(inp or {})},
+                            "function": {"name": name, "arguments": _fjson.dumps(inp or {})},
                         }
                     )
             entry: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts) or None}
@@ -239,10 +240,10 @@ class _OpenAICompatMessages:
                 # Some gateways hand back the arguments already parsed (bug
                 # 148): json.loads on a dict was a TypeError that killed the
                 # turn. An object is taken as-is; anything else must be JSON.
-                args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
+                args = raw_args if isinstance(raw_args, dict) else _fjson.loads(raw_args)
                 if not isinstance(args, dict):
                     raise json.JSONDecodeError("arguments are not an object", str(raw_args), 0)
-            except (json.JSONDecodeError, TypeError) as exc:
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 # Not {} (bug 82): the bridge then ran the tool with no
                 # arguments and the model learned "query is required"
                 # instead of "your JSON was broken". The reserved key is

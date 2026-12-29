@@ -123,6 +123,38 @@ def tool_defs() -> list[dict]:
             "strict": True,
         },
         {
+            "name": "search_and_read",
+            "description": (
+                "Search the web AND read the top results in parallel, returning compact "
+                "query-focused passages in one turn instead of separate web_search + "
+                "read_page calls. Prefer this for factual/technical lookups to cut turns "
+                "and token usage by 3-10x."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Short keyword query."},
+                    "intent": {
+                        "type": "string",
+                        "enum": ["auto", "web", "news", "video", "shopping", "academic", "code",
+                                 "local", "reference", "forum"],
+                        "description": "Search intent ('auto' classifies automatically).",
+                    },
+                    "k": {"type": "integer", "description": "Search results to return, 1-12."},
+                    "read_top_k": {"type": "integer", "description": "Top pages to read in parallel, 1-4."},
+                    "freshness": {
+                        "type": "string",
+                        "enum": ["all", "day", "week", "month", "year"],
+                    },
+                    "domains": {"type": "array", "items": {"type": "string"}},
+                    "locale": {"type": "string"},
+                },
+                "required": ["query", "intent"],
+                "additionalProperties": False,
+            },
+            "strict": True,
+        },
+        {
             "name": "read_page",
             "description": (
                 "Fetch one URL and return its readable text as markdown. Use this only "
@@ -259,10 +291,11 @@ class ToolBridge:
     assemble sources without re-fetching anything.
     """
 
-    def __init__(self, engine, *, subtask_id: str = "") -> None:
+    def __init__(self, engine, *, subtask_id: str = "", shared_reads: dict[str, Doc] | None = None) -> None:
         self.engine = engine
         self.subtask_id = subtask_id
         self.seen_docs: dict[str, Doc] = {}
+        self.shared_reads = shared_reads
         self.items: list[Item] = []
         self.calls = 0
         self.report: WorkerReport | None = None
@@ -280,6 +313,8 @@ class ToolBridge:
                 return f"Tool call rejected: {args['_error']}", True
             if name == "web_search":
                 return await self._web_search(args), False
+            if name == "search_and_read":
+                return await self._search_and_read(args), False
             if name == "read_page":
                 return await self._read_page(args)
             if name == "read_page_rendered":
@@ -381,6 +416,42 @@ class ToolBridge:
             lines.append(f"{i}. {d.title[:TITLE_LIMIT]}{mark}\n   {d.url}\n   {d.snippet[:SNIPPET_LIMIT]}")
         return "\n".join(lines)
 
+    async def _search_and_read(self, args: dict) -> str:
+        text = str(args.get("query", ""))[:300]
+        intent = args.get("intent", "auto")
+        k = max(1, min(int(args.get("k") or 6), 12))
+        read_top_k = max(1, min(int(args.get("read_top_k") or 3), 4))
+        res = await self.engine.search_and_read(
+            text,
+            intent=intent,
+            k=k,
+            read_top_k=read_top_k,
+            max_passage_chars=1500,
+            domains=args.get("domains") or None,
+            freshness=args.get("freshness") or "all",
+            locale=str(args.get("locale") or "")[:16],
+        )
+        if not res.docs:
+            if res.failed:
+                return f"No results for {text!r} (providers failed: {res.failed})."
+            note = self._circuit_open_note(intent)
+            return f"No results for {text!r}.{note}" if note else f"No results for {text!r}."
+        lines = [f"{len(res.docs)} results (sources: {', '.join(res.used)})"]
+        for i, d in enumerate(res.docs, 1):
+            prev = self.seen_docs.get(d.url)
+            if prev is None or (d.text and not prev.text):
+                self.seen_docs[d.url] = d
+            if d.text and self.shared_reads is not None and d.url not in self.shared_reads:
+                self.shared_reads[d.url] = d
+            agree = d.meta.get("agreement", 1)
+            mark = f" [confirmed by {agree} providers]" if agree > 1 else ""
+            lines.append(f"{i}. {d.title[:TITLE_LIMIT]}{mark}\n   {d.url}")
+            if d.text:
+                lines.append(f"   --- passages ---\n   {d.text[:1500]}")
+            elif d.snippet:
+                lines.append(f"   {d.snippet[:SNIPPET_LIMIT]}")
+        return "\n".join(lines)
+
     async def _read_page(self, args: dict, *, rendered: bool = False) -> tuple[str, bool]:
         url = str(args.get("url", ""))
         if not url.startswith("http"):
@@ -394,8 +465,12 @@ class ToolBridge:
                       and hasattr(self.engine, "read"))
         res = None
         read_doc = None
+        if not rendered and self.shared_reads is not None and url in self.shared_reads:
+            read_doc = self.shared_reads[url]
         try:
-            if via_engine:
+            if read_doc is not None:
+                pass
+            elif via_engine:
                 # swarm_read_via_engine: the same path the MCP tool and the
                 # CLI take -- lean reads, markdown negotiation, DOI fallback,
                 # listings, and the cache entry the search's prefetch wrote
@@ -447,7 +522,10 @@ class ToolBridge:
                     links = page_links(body, res.final_url or url, max_links)
         doc = self.seen_docs.get(url) or Doc(url=url, source="read_page")
         doc.text = text
+        doc.fetched_via = via
         self.seen_docs[url] = doc
+        if self.shared_reads is not None and url not in self.shared_reads and text:
+            self.shared_reads[url] = doc.model_copy()
         header = f"[{url}] fetched via {via}"
         out = ""
         if paging:

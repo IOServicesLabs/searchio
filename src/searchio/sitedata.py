@@ -16,6 +16,7 @@ not hold what it expects, so a caller keeps whatever it had.
 from __future__ import annotations
 
 import datetime as _dt
+from . import _fastjson as _fjson
 import json
 import re
 from urllib.parse import parse_qs, urlsplit
@@ -221,7 +222,7 @@ def _x_payloads(html: str):
             if len(raw) < 200 or not raw.startswith('"{\\"'):
                 continue
             try:
-                data = json.loads(json.loads(raw))
+                data = _fjson.loads(_fjson.loads(raw))
             except (ValueError, TypeError):
                 continue
             if isinstance(data, dict):

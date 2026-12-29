@@ -146,6 +146,12 @@ class Provider(abc.ABC):
             return True
         return bool(getattr(settings, self.key_field, ""))
 
+    def warm_origins(self) -> tuple[str, ...]:
+        """Origin URLs this provider queries, used by ``Engine.warmup()``."""
+        if self.primary_domain:
+            return (f"https://{self.primary_domain}",)
+        return ()
+
     def supports(self, intent: str) -> bool:
         return any(c.value == intent for c in self.caps)
 

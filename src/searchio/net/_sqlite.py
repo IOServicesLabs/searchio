@@ -59,6 +59,11 @@ class LockedConnection:
             rows = cur.fetchall() if cur.description else []
             return _Rows(rows, cur.rowcount)
 
+    def executemany(self, sql: str, seq_of_params: Any) -> int:
+        with self._lock:
+            cur = self._db.executemany(sql, seq_of_params)
+            return cur.rowcount
+
     def executescript(self, script: str) -> None:
         with self._lock:
             self._db.executescript(script)
@@ -86,6 +91,8 @@ def connect_locked(path: str) -> LockedConnection:
         db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA cache_size=-8000")
     except sqlite3.Error:
         pass
     return LockedConnection(db)

@@ -118,7 +118,9 @@ async def shutdown() -> None:
 
 
 def _to_jsonable(obj: Any) -> Any:
-    """Pydantic model -> plain dict, recursively; anything else passes through."""
+    """Pydantic model -> plain dict, recursively; plain primitives short-circuit."""
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
     if hasattr(obj, "model_dump"):
         return obj.model_dump()
     if isinstance(obj, list):
@@ -157,6 +159,11 @@ class PaymentGate:
     def __init__(self, spec: str | None = None) -> None:
         self.spec = spec if spec is not None else os.environ.get("SEARCHIO_MCP_PAYMENT", "")
         self.enabled = bool(self.spec)
+        self._static_bearer = (
+            f"Bearer {self.spec.split(':', 1)[1]}"
+            if (self.spec.startswith("static:") and self.spec.split(":", 1)[1])
+            else ""
+        )
 
     @property
     def scheme(self) -> str:
@@ -170,12 +177,7 @@ class PaymentGate:
     async def verify(self, tool: str, auth: str | None) -> None:
         if not self.enabled:
             return
-        ok = False
-        if self.spec.startswith("static:"):
-            token = self.spec.split(":", 1)[1]
-            if token and isinstance(auth, str):
-                ok = hmac.compare_digest(auth, f"Bearer {token}")
-        if ok:
+        if self._static_bearer and isinstance(auth, str) and hmac.compare_digest(auth, self._static_bearer):
             return
         # 402 Payment Required. The X-Payment header is where a facilitator
         # advertises what to pay; a static deployment just names the tool.
@@ -457,6 +459,54 @@ def build_server() -> "FastMCP":
         res = await _guarded("search", eng.search(
             query.strip(), intent=intent.strip().lower(), k=k, domains=doms,
             freshness=freshness.strip().lower(), locale=locale.strip(),
+        ))
+        return {
+            "query": query,
+            "intent": intent,
+            "elapsed_ms": res.elapsed_ms,
+            "providers_used": res.used,
+            "providers_failed": res.failed,
+            "results": [_to_jsonable(d) for d in res.docs],
+        }
+
+    @mcp.tool()
+    async def search_and_read(
+        query: str,
+        intent: str = "auto",
+        k: int = 8,
+        read_top_k: int = 3,
+        max_passage_chars: int = 1500,
+        domains: str = "",
+        freshness: str = "all",
+        locale: str = "",
+    ) -> dict:
+        """One-shot search + parallel read + query-focused BM25 passage extraction.
+
+        Faster and far more token-efficient than calling `search` followed by
+        multiple `read_url` calls: returns ranked search results with compact
+        relevant passages already extracted for the top ``read_top_k`` pages.
+
+        Args:
+            query: What to search for.
+            intent: auto | web | code | academic | news | shopping | forum | video.
+            k: Total search results to return (1-30).
+            read_top_k: Top results to fetch and extract passages from (0-8).
+            max_passage_chars: Maximum passage characters per read result.
+            domains: Comma-separated allowlist, e.g. "docs.python.org".
+            freshness: all | day | week | month | year.
+            locale: BCP-47 market/language tag, e.g. "de-DE".
+        """
+        eng = await _engine()
+        doms = [d.strip() for d in domains.split(",") if d.strip()]
+        res = await _guarded("search", eng.search_and_read(
+            query.strip(),
+            intent=intent.strip().lower(),
+            k=k,
+            read_top_k=read_top_k,
+            max_passage_chars=max_passage_chars,
+            domains=doms,
+            freshness=freshness.strip().lower(),
+            locale=locale.strip(),
         ))
         return {
             "query": query,

@@ -40,6 +40,7 @@ class Budget:
 
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
     started: float = field(default_factory=time.monotonic)
     stopped_reason: str = ""
 
@@ -57,13 +58,19 @@ class Budget:
 
     @property
     def estimated_cost(self) -> float:
-        return (self.input_tokens / 1e6) * self.price_in + (
+        # Prompt-cache reads bill at 10% of standard input token price.
+        billable_in = max(0, self.input_tokens - self.cache_read_tokens) + 0.1 * self.cache_read_tokens
+        return (billable_in / 1e6) * self.price_in + (
             self.output_tokens / 1e6
         ) * self.price_out
 
-    def record(self, input_tokens: int, output_tokens: int) -> None:
+    def record(
+        self, input_tokens: int, output_tokens: int, *, cache_read_tokens: int = 0
+    ) -> None:
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
+        if cache_read_tokens > 0:
+            self.cache_read_tokens += cache_read_tokens
 
     def remaining_tokens(self) -> int:
         return max(0, self.max_tokens - self.total_tokens)
@@ -96,7 +103,7 @@ class Budget:
         return not reason
 
     def summary(self) -> dict:
-        return {
+        out = {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
@@ -104,3 +111,6 @@ class Budget:
             "elapsed_s": round(self.elapsed_s, 1),
             "stopped_reason": self.stopped_reason,
         }
+        if self.cache_read_tokens:
+            out["cache_read_tokens"] = self.cache_read_tokens
+        return out

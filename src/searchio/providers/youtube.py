@@ -34,6 +34,7 @@ import json
 import re
 from urllib.parse import urlencode
 
+from .. import _fastjson as _fjson
 from ..models import Capability, Doc, Query
 from .base import Provider, ProviderContext
 
@@ -105,6 +106,19 @@ def extract_initial_data(html: str) -> dict | None:
             i += 1
         if i >= len(html) or html[i] != "{":
             return None
+        # Fast path: YouTube terminates ytInitialData with ";</script>"
+        script_end = html.find("</script>", i)
+        if script_end > i:
+            cand = html[i:script_end].rstrip()
+            if cand.endswith(";"):
+                cand = cand[:-1].rstrip()
+            if cand.endswith("}"):
+                try:
+                    data = _fjson.loads(cand)
+                    if isinstance(data, dict):
+                        return data
+                except ValueError:
+                    pass
         try:
             data, _ = _JSON_DECODER.raw_decode(html, i)
         except ValueError:
@@ -114,16 +128,26 @@ def extract_initial_data(html: str) -> dict | None:
 
 
 def _walk(node, key: str):
-    """Every dict named ``key`` in the tree, in document order."""
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k == key and isinstance(v, dict):
-                yield v
-            else:
-                yield from _walk(v, key)
-    elif isinstance(node, list):
-        for v in node:
-            yield from _walk(v, key)
+    """Every dict named ``key`` in the tree, in document order (iterative)."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            # Reverse push so left-to-right document order matches recursive walk
+            for k, v in reversed(list(cur.items())):
+                if k == key and isinstance(v, dict):
+                    stack.append((_WALK_EMIT, v))
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, tuple) and len(cur) == 2 and cur[0] is _WALK_EMIT:
+            yield cur[1]
+        elif isinstance(cur, list):
+            for v in reversed(cur):
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+
+
+_WALK_EMIT = object()
 
 
 def _text(node) -> str:

@@ -301,7 +301,7 @@ class TestVehicleItems:
     def test_off_a_vehicle_query_goes_to_the_retail_sites(self, tmp_path):
         items, ladder, router = self._run(tmp_path, False)
         assert len(router.queries) == 1
-        assert "ebay.com" in router.queries[0].domains and "autotrader.com" not in router.queries[0].domains
+        assert router.queries[0].domains == []
         assert ladder.fetched == [EBAY]
         assert [it.title for it in items] == ["2022 Ford F150 bedside decal FX4 Off Road"]
 
@@ -318,7 +318,7 @@ class TestVehicleItems:
 
     def test_on_a_part_query_still_goes_to_the_retail_sites(self, tmp_path):
         items, ladder, router = self._run(tmp_path, True, query="2022 ford f-150 fx4 decals")
-        assert "ebay.com" in router.queries[0].domains and ladder.fetched == [EBAY]
+        assert router.queries[0].domains == [] and ladder.fetched == [EBAY]
         assert len(items) == 1 and items[0].price.amount == 80.86
 
     def test_on_a_slow_page_does_not_hold_the_answer(self, tmp_path, monkeypatch):

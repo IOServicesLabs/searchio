@@ -23,8 +23,11 @@ everything.
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
+from functools import lru_cache
+import math
+import re
+import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .models import Doc, Item
@@ -32,13 +35,13 @@ from .models import Doc, Item
 RRF_K = 60
 
 # Parameters that never change what a page says.
-_JUNK_PARAMS = {
+_JUNK_PARAMS = frozenset({
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
     "fbclid", "gclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid",
     "ref", "ref_", "referrer", "source", "spm", "_ga", "igshid", "yclid",
     "ck_subscriber_id", "sc_channel", "sc_campaign", "trk", "trkCampaign",
     "msockid", "srsltid",
-}
+})
 
 #: strip_result_trackers: the subset an engine or ad network stamps on a link
 #: on the way out and the page never reads. Narrower than _JUNK_PARAMS on
@@ -50,6 +53,7 @@ _CLICK_PARAMS = frozenset({
 })
 
 
+@lru_cache(maxsize=4096)
 def strip_trackers(url: str) -> str:
     """``url`` without its click-tracking parameters; everything else,
     spelling and order included, is left exactly as it was."""
@@ -68,6 +72,7 @@ def strip_trackers(url: str) -> str:
 _AMAZON_DP = re.compile(r"^(?P<pre>/(?:[^/]+/)?)?(?:dp|gp/product)/(?P<asin>[A-Z0-9]{10})", re.I)
 
 
+@lru_cache(maxsize=4096)
 def canonical_url(url: str) -> str:
     """A stable key for "the same page".
 
@@ -98,9 +103,13 @@ def canonical_url(url: str) -> str:
 
     if len(path) > 1:
         path = path.rstrip("/")
-    query = urlencode(
-        sorted((k, v) for k, v in parse_qsl(p.query, keep_blank_values=False)
-               if k.lower() not in _JUNK_PARAMS)
+    query = (
+        urlencode(
+            sorted((k, v) for k, v in parse_qsl(p.query, keep_blank_values=False)
+                   if k.lower() not in _JUNK_PARAMS)
+        )
+        if p.query
+        else ""
     )
     return urlunsplit((scheme, host, path, query, ""))
 
@@ -110,21 +119,38 @@ def canonical_url(url: str) -> str:
 _TOKEN = re.compile(r"[a-z0-9]{3,}")
 
 
-def _shingles(text: str, n: int = 3) -> set[str]:
+def _shingles(text: str, n: int = 3) -> frozenset[str]:
     words = _TOKEN.findall(text.lower())
     if len(words) < n:
-        return set(words)
-    return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
+        return frozenset(words)
+    return frozenset(" ".join(words[i : i + n]) for i in range(len(words) - n + 1))
+
+
+def _jaccard_sets(sa: frozenset[str], sb: frozenset[str], *, min_threshold: float = 0.0) -> float:
+    la, lb = len(sa), len(sb)
+    if not la or not lb:
+        return 0.0
+    if min_threshold > 0.0:
+        # Upper bound: |A∩B|/|A∪B| <= min(|A|,|B|)/max(|A|,|B|). Reject in O(1)
+        # without hashing intersections when the length ratio cannot reach threshold.
+        if (la if la < lb else lb) < min_threshold * (lb if la < lb else la):
+            return 0.0
+    inter = len(sa & sb)
+    if not inter:
+        return 0.0
+    return inter / (la + lb - inter)
 
 
 def jaccard(a: str, b: str) -> float:
-    sa, sb = _shingles(a), _shingles(b)
-    if not sa or not sb:
-        return 0.0
-    return len(sa & sb) / len(sa | sb)
+    return _jaccard_sets(_shingles(a), _shingles(b))
 
 
-def dedupe_docs(docs: list[Doc], *, near_threshold: float = 0.82) -> list[Doc]:
+def dedupe_docs(
+    docs: list[Doc],
+    *,
+    near_threshold: float = 0.82,
+    shingle_cache: dict[int, frozenset[str]] | None = None,
+) -> list[Doc]:
     """Collapse duplicate documents, keeping the best-ranked copy.
 
     Exact canonical-URL match first (cheap, certain), then a shingle-overlap
@@ -155,17 +181,24 @@ def dedupe_docs(docs: list[Doc], *, near_threshold: float = 0.82) -> list[Doc]:
 
     unique = list(by_url.values())
     out: list[Doc] = []
+    out_shingles: list[frozenset[str]] = []
+    out_domains: list[str] = []
     for d in unique:
-        probe = f"{d.title} {d.snippet}"
+        s_d = _shingles(f"{d.title} {d.snippet}")
+        if shingle_cache is not None:
+            shingle_cache[id(d)] = s_d
+        dom = d.domain
         dup_of = None
-        for kept in out:
-            if kept.domain == d.domain:
+        for kept, s_k, k_dom in zip(out, out_shingles, out_domains):
+            if k_dom == dom:
                 continue  # same site, different page: not a syndication dupe
-            if jaccard(probe, f"{kept.title} {kept.snippet}") >= near_threshold:
+            if _jaccard_sets(s_d, s_k, min_threshold=near_threshold) >= near_threshold:
                 dup_of = kept
                 break
         if dup_of is None:
             out.append(d)
+            out_shingles.append(s_d)
+            out_domains.append(dom)
         else:
             dup_of.meta.setdefault("near_duplicates", []).append(d.url)
     return out
@@ -212,7 +245,10 @@ def rrf(lists: dict[str, list[Doc]], *, k: int = RRF_K, weights: dict[str, float
     return out
 
 
-def _collapse_syndication(docs: list[Doc], *, near_threshold: float = 0.82) -> list[Doc]:
+def _collapse_syndication(
+    docs: list[Doc], *, near_threshold: float = 0.82,
+    shingle_cache: dict[int, frozenset[str]] | None = None,
+) -> list[Doc]:
     """The near-duplicate (syndication) pass over an already-URL-unique list.
 
     dedupe_docs runs this per-provider, but fuse keys rrf by canonical_url --
@@ -224,25 +260,159 @@ def _collapse_syndication(docs: list[Doc], *, near_threshold: float = 0.82) -> l
     keeps distinct pages of one site apart, as in dedupe_docs.
     """
     out: list[Doc] = []
+    out_shingles: list[frozenset[str]] = []
+    out_domains: list[str] = []
     for d in docs:
-        probe = f"{d.title} {d.snippet}"
+        did = id(d)
+        s_d = shingle_cache.get(did) if shingle_cache is not None else None
+        if s_d is None:
+            s_d = _shingles(f"{d.title} {d.snippet}")
+        dom = d.domain
         dup_of = None
-        for kept in out:
-            if kept.domain == d.domain:
+        for kept, s_k, k_dom in zip(out, out_shingles, out_domains):
+            if k_dom == dom:
                 continue
-            if jaccard(probe, f"{kept.title} {kept.snippet}") >= near_threshold:
+            if _jaccard_sets(s_d, s_k, min_threshold=near_threshold) >= near_threshold:
                 dup_of = kept
                 break
         if dup_of is None:
             out.append(d)
+            out_shingles.append(s_d)
+            out_domains.append(dom)
         else:
             dup_of.meta.setdefault("near_duplicates", []).append(d.url)
     return out
 
 
+_BM25_STOP = frozenset({
+    "the", "and", "for", "with", "how", "what", "why", "who", "when", "where",
+    "best", "top", "is", "are", "was", "were", "of", "to", "in", "on", "at",
+    "a", "an", "by", "or", "as", "it", "be", "from", "that", "this", "does",
+    "do", "can", "should", "about", "into", "your", "you",
+})
+_BM25_TOK = re.compile(r"[a-z0-9][a-z0-9\-]{1,}")
+_CODE_COMPACT = re.compile(r"-|(?<=\d)\s+(?=[a-z])|(?<=[a-z])\s+(?=\d)")
+
+
+def _fold_ascii(text: str) -> str:
+    if not text:
+        return ""
+    if text.isascii():
+        return text.lower()
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text.lower())
+        if not unicodedata.combining(ch)
+    )
+
+
+def _bm25_tokens(text: str) -> list[str]:
+    return [t for t in _BM25_TOK.findall(_fold_ascii(text)) if t not in _BM25_STOP]
+
+
+def rerank_docs(
+    query: str,
+    docs: list[Doc],
+    *,
+    max_per_domain: int = 0,
+    bm25_weight: float = 0.35,
+) -> list[Doc]:
+    """Hybrid BM25F + RRF reranking with exact-code/phrase boost and domain diversity.
+
+    Preserves multi-provider RRF consensus as the primary signal while using
+    weighted BM25F (title 3x, URL slug 2x, snippet 1x) + exact model-code/phrase
+    bonuses to promote tightly relevant hits and demote rank-1 SEO filler.
+    """
+    if len(docs) <= 1 or not query.strip():
+        return docs
+
+    q_terms = list(dict.fromkeys(_bm25_tokens(query)))
+    if not q_terms:
+        return docs
+    q_fold = " ".join(_fold_ascii(query).split())
+    q_codes = [
+        _CODE_COMPACT.sub("", t)
+        for t in q_terms
+        if any(c.isdigit() for c in t) and any(c.isalpha() for c in t)
+    ]
+
+    n = len(docs)
+    # Build per-field token counters once per doc
+    doc_fields: list[tuple[dict[str, int], dict[str, int], dict[str, int], str, str, float]] = []
+    df: dict[str, int] = defaultdict(int)
+    avg_len = 0.0
+    for d in docs:
+        t_toks = _bm25_tokens(d.title)
+        u_toks = _bm25_tokens(urlsplit(d.url).path.replace("/", " ").replace("_", " "))
+        s_toks = _bm25_tokens(d.snippet)
+        tf_t: dict[str, int] = defaultdict(int)
+        tf_u: dict[str, int] = defaultdict(int)
+        tf_s: dict[str, int] = defaultdict(int)
+        for w in t_toks:
+            tf_t[w] += 1
+        for w in u_toks:
+            tf_u[w] += 1
+        for w in s_toks:
+            tf_s[w] += 1
+        present = set(tf_t) | set(tf_u) | set(tf_s)
+        for term in q_terms:
+            if term in present:
+                df[term] += 1
+        dlen = len(t_toks) * 3.0 + len(u_toks) * 2.0 + len(s_toks)
+        avg_len += dlen
+        hay_fold = _fold_ascii(f"{d.title} {d.snippet} {d.url}")
+        doc_fields.append((tf_t, tf_u, tf_s, hay_fold, _CODE_COMPACT.sub("", hay_fold) if q_codes else "", dlen))
+    avg_len = max(avg_len / n, 1.0)
+
+    # Precompute IDF once per query term outside the document loop
+    idfs = {term: math.log(1.0 + (n - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5)) for term in q_terms}
+    k1, b = 1.5, 0.75
+    raw_bm25: list[float] = []
+    max_rrf = max((d.score for d in docs), default=1.0) or 1.0
+    for tf_t, tf_u, tf_s, hay_fold, compact_hay, doc_len in doc_fields:
+        score = 0.0
+        denom_base = k1 * (1.0 - b + b * doc_len / avg_len)
+        for term in q_terms:
+            tf = tf_t.get(term, 0) * 3.0 + tf_u.get(term, 0) * 2.0 + tf_s.get(term, 0)
+            if tf <= 0:
+                continue
+            score += idfs[term] * (tf * (k1 + 1.0)) / (tf + denom_base)
+        # Exact phrase bonus for multi-word queries
+        if len(q_terms) >= 2 and q_fold in hay_fold:
+            score *= 1.25
+        # Exact compact model-code match bonus (e.g. wh-1000xm5 == WH1000XM5)
+        if q_codes and all(c in compact_hay for c in q_codes):
+            score += 1.5
+        raw_bm25.append(score)
+
+    max_bm25 = max(raw_bm25, default=0.0)
+    if max_bm25 > 0.0:
+        w = max(0.0, min(0.8, bm25_weight))
+        for d, bm in zip(docs, raw_bm25):
+            rrf_norm = (d.score / max_rrf) if max_rrf > 0 else 0.0
+            bm_norm = bm / max_bm25
+            d.score = (1.0 - w) * rrf_norm + w * bm_norm
+        docs.sort(key=lambda x: x.score, reverse=True)
+
+    if max_per_domain > 0:
+        kept: list[Doc] = []
+        overflow: list[Doc] = []
+        counts: dict[str, int] = defaultdict(int)
+        for d in docs:
+            dom = d.domain
+            if not dom or counts[dom] < max_per_domain:
+                counts[dom] += 1
+                kept.append(d)
+            else:
+                overflow.append(d)
+        docs = kept + overflow
+    return docs
+
+
 def fuse(lists: dict[str, list[Doc]], *, k: int = RRF_K,
-         weights: dict[str, float] | None = None, limit: int = 20) -> list[Doc]:
-    """Dedupe, then fuse, then collapse cross-provider syndication, then trim.
+         weights: dict[str, float] | None = None, limit: int = 20,
+         query: str = "", max_per_domain: int = 0) -> list[Doc]:
+    """Dedupe, then fuse, then collapse cross-provider syndication, optionally
+    rerank with BM25F + domain diversity, then trim.
 
     The order matters (see the module docstring): exact/URL dedup runs
     per-provider BEFORE rrf so a tracking-param variant cannot outrank
@@ -250,9 +420,25 @@ def fuse(lists: dict[str, list[Doc]], *, k: int = RRF_K,
     on the fused ranking, where syndicated copies from different providers
     finally meet (bug 45).
     """
-    cleaned = {name: dedupe_docs(docs) for name, docs in lists.items() if docs}
+    scache: dict[int, frozenset[str]] = {}
+    cleaned = {name: dedupe_docs(docs, shingle_cache=scache) for name, docs in lists.items() if docs}
     fused = rrf(cleaned, k=k, weights=weights)
-    return _collapse_syndication(fused)[:limit]
+    collapsed = _collapse_syndication(fused, shingle_cache=scache)
+    if query:
+        collapsed = rerank_docs(query, collapsed, max_per_domain=max_per_domain)
+    elif max_per_domain > 0:
+        kept: list[Doc] = []
+        overflow: list[Doc] = []
+        counts: dict[str, int] = defaultdict(int)
+        for d in collapsed:
+            dom = d.domain
+            if not dom or counts[dom] < max_per_domain:
+                counts[dom] += 1
+                kept.append(d)
+            else:
+                overflow.append(d)
+        collapsed = kept + overflow
+    return collapsed[:limit]
 
 
 # ── items ────────────────────────────────────────────────────────────────────

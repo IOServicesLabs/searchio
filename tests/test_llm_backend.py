@@ -28,7 +28,7 @@ class TestToolTranslation:
     def test_wraps_schema_in_function_envelope(self):
         oa = _anthropic_tools_to_openai(tool_defs())
         assert {t["function"]["name"] for t in oa} == {
-            "web_search", "read_page", "read_page_rendered", "find_items", "submit_report"
+            "web_search", "search_and_read", "read_page", "read_page_rendered", "find_items", "submit_report"
         }
         search = next(t for t in oa if t["function"]["name"] == "web_search")
         assert search["type"] == "function"

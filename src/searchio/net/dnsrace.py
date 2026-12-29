@@ -17,6 +17,7 @@ returned addresses exactly as they vet ``getaddrinfo``'s.
 from __future__ import annotations
 
 import concurrent.futures
+from functools import lru_cache
 import ipaddress
 import os
 import random
@@ -146,10 +147,15 @@ def _hosts_names() -> set[str]:
         return _HOSTS
 
 
+@lru_cache(maxsize=2048)
+def _encode_qname(host: str) -> bytes:
+    qname = b"".join(bytes([len(p)]) + p.encode("idna") for p in host.rstrip(".").split("."))
+    return qname + b"\x00" + struct.pack(">HH", 1, 1)
+
+
 def _query(host: str) -> tuple[int, bytes]:
     tid = random.randrange(65536)
-    qname = b"".join(bytes([len(p)]) + p.encode("idna") for p in host.rstrip(".").split("."))
-    return tid, struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + qname + b"\x00" + struct.pack(">HH", 1, 1)
+    return tid, struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + _encode_qname(host)
 
 
 def _skip_name(data: bytes, i: int) -> int:

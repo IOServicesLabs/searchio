@@ -14,9 +14,12 @@ from .apis import (
     BraveSearchAPI,
     Crossref,
     GitHubRepos,
+    GoogleNewsRSS,
     HackerNews,
     Marginalia,
     OpenAlex,
+    PubMed,
+    SearXNG,
     SerpApiProvider,
     SerperAPI,
     StackExchange,
@@ -24,9 +27,10 @@ from .apis import (
     Wikipedia,
 )
 from .base import Provider
-from .engines import Bing, DuckDuckGo, SidecarSearch, Yahoo
+from .engines import Bing, BraveHTML, DuckDuckGo, Mojeek, SidecarSearch, Yahoo
 from .facebook import FacebookMarketplace
 from .marketplace import MarketplaceItems, SidecarListings
+from .sitediscovery import DirectSiteDiscovery
 from .youtube import YouTube
 
 
@@ -38,10 +42,14 @@ def default_providers() -> list[Provider]:
     -- which is how a user finds out that adding a key would help.
     """
     return [
-        # Keyless general web
+        # Keyless general web (multi-index diversity: Bing-family + Brave + Mojeek)
         DuckDuckGo(),
         Yahoo(),
+        BraveHTML(),
         Bing(),
+        Mojeek(),
+        # Optional self-hosted / federated metasearch (SEARCHIO_SEARXNG_URLS)
+        SearXNG(),
         # Keyless general web, opt-in (marginalia_enabled; CC-BY-NC-SA)
         Marginalia(),
         # Optional official SERP APIs (dormant unless their SEARCHIO_*_KEY is set)
@@ -49,12 +57,16 @@ def default_providers() -> list[Provider]:
         SerperAPI(),
         TavilyAPI(),
         SerpApiProvider(),
+        # Direct site discovery (/llms.txt + robots.txt Sitemap:) for scoped domains
+        DirectSiteDiscovery(),
         # Keyless structured
+        GoogleNewsRSS(),
         Wikipedia(),
         HackerNews(),
         YouTube(),
         ArxivProvider(),
         OpenAlex(),
+        PubMed(),
         Crossref(),
         GitHubRepos(),
         StackExchange(),

@@ -47,9 +47,11 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .. import _fastjson as _fjson
 from . import persona as persona_mod
 
 log = logging.getLogger(__name__)
@@ -81,10 +83,13 @@ LOCAL_DIR = "site-sessions"
 _LOCAL_STAT_S = 2.0
 
 
+@lru_cache(maxsize=1024)
 def _is_loopback(host: str) -> bool:
     h = host.lower().strip("[]")
     if h == "localhost" or h.endswith(".localhost"):
         return True
+    if not h or (h[0].isalpha() and ":" not in h):
+        return False
     try:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
@@ -116,6 +121,7 @@ def _is_public_suffix(domain: str) -> bool:
     return "." not in domain or domain in PUBLIC_SUFFIXES
 
 
+@lru_cache(maxsize=2048)
 def _norm_domain(domain: str) -> str:
     """Cookie domains compare dot- and www.-stripped (bug 155's rule)."""
     return domain.lstrip(".").removeprefix("www.").lower()

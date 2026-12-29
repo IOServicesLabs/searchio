@@ -18,29 +18,33 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .. import _fastjson as _fjson
 from ._sqlite import connect_locked
 
 #: Rows kept; the oldest go first.
 MAX_ROWS = 2048
 
 
-def _to_json(res) -> str:
+def _to_json(res, k: int = 0) -> str:
     out: dict[str, Any] = {}
     for f in dataclasses.fields(res):
         v = getattr(res, f.name)
         out[f.name] = [d.model_dump(mode="json") for d in v] if f.name == "docs" else v
-    return json.dumps(out)
+    out["_k"] = int(k or getattr(res, "_k", 0) or len(res.docs))
+    return _fjson.dumps(out)
 
 
 def _from_json(text: str):
     from ..models import Doc
     from ..router import RouteResult
 
-    raw = json.loads(text)
+    raw = _fjson.loads(text)
     known = {f.name for f in dataclasses.fields(RouteResult)}
     kw = {k: v for k, v in raw.items() if k in known}
     kw["docs"] = [Doc.model_validate(d) for d in kw.get("docs") or []]
-    return RouteResult(**kw)
+    res = RouteResult(**kw)
+    res._k = int(raw.get("_k") or len(res.docs))
+    return res
 
 
 class QueryCacheStore:
@@ -75,7 +79,7 @@ class QueryCacheStore:
         except Exception:  # noqa: BLE001 -- a row that will not decode is a miss
             return None
 
-    def put(self, key: tuple, entry: tuple) -> None:
+    def put(self, key: tuple, entry: tuple, k: int = 0) -> None:
         if self._db is None:
             return
         expires_mono, res = entry
@@ -83,7 +87,7 @@ class QueryCacheStore:
             with self._db.transaction():
                 self._db.execute("INSERT OR REPLACE INTO q VALUES (?, ?, ?)",
                                  (self._key(key), time.time() + (expires_mono - time.monotonic()),
-                                  _to_json(res)))
+                                  _to_json(res, k=k)))
                 self._puts += 1
                 if self._puts % 64 == 0:
                     self._db.execute(

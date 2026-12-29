@@ -30,6 +30,7 @@ import json
 import logging
 import sqlite3
 
+from .. import _fastjson as _fjson
 from ._sqlite import connect_locked
 import time
 from dataclasses import dataclass
@@ -259,8 +260,8 @@ class ClearanceStore:
     @staticmethod
     def _from_row(domain: str, row) -> Clearance | None:
         try:
-            cookies = json.loads(row[0])
-        except (json.JSONDecodeError, TypeError):
+            cookies = _fjson.loads(row[0])
+        except (json.JSONDecodeError, TypeError, ValueError):
             return None
         if not isinstance(cookies, dict):
             return None  # a hand-edited row must not become a header() crash

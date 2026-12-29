@@ -9,6 +9,7 @@ nothing and is not valid UTF-8 goes to a statistical detector
 from __future__ import annotations
 
 import codecs
+from functools import lru_cache
 import re
 
 #: Set by the Ladder from Settings.charset_detect.
@@ -33,6 +34,7 @@ _ALIASES = {
 }
 
 
+@lru_cache(maxsize=256)
 def _codec(label: str | None) -> str | None:
     """A usable Python codec name for a declared label, else None."""
     if not label:
@@ -61,6 +63,11 @@ def decode(raw: bytes, header_charset: str | None, content_type: str = "") -> st
     the header charset, else lossy UTF-8."""
     if not _ON[0]:
         return raw.decode(header_charset or "utf-8", errors="replace")
+    # Fast path for the 95%+ case: explicit UTF-8 header without BOM
+    if header_charset and header_charset.strip().lower() in ("utf-8", "utf8"):
+        if raw.startswith(codecs.BOM_UTF8):
+            return raw.decode("utf-8-sig", errors="replace")
+        return raw.decode("utf-8", errors="replace")
     for bom, name in _BOMS:
         if raw.startswith(bom):
             return raw.decode(name, errors="replace")

@@ -17,9 +17,16 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
+
+
+@lru_cache(maxsize=4096)
+def _domain_of_url(url: str) -> str:
+    return urlsplit(url).netloc.lower().removeprefix("www.")
 
 
 class Capability(str, Enum):
@@ -58,9 +65,7 @@ class Doc(BaseModel):
 
     @property
     def domain(self) -> str:
-        from urllib.parse import urlsplit
-
-        return urlsplit(self.url).netloc.lower().removeprefix("www.")
+        return _domain_of_url(self.url)
 
 
 class Price(BaseModel):
@@ -101,9 +106,7 @@ class Item(BaseModel):
 
     @property
     def domain(self) -> str:
-        from urllib.parse import urlsplit
-
-        return urlsplit(self.url).netloc.lower().removeprefix("www.")
+        return _domain_of_url(self.url)
 
 
 class Query(BaseModel):
@@ -139,6 +142,9 @@ class FetchResult(BaseModel):
     #: True when the body was served by the challenge/fidelity sidecar
     #: (ladder ``rendered=True``, or the one-shot engine-shell auto-rescue).
     rendered: bool = False
+    #: Internal marker set by Ladder when blocks.classify() already approved
+    #: this body so downstream extractors skip redundant re-classification.
+    _classified_ok: bool = PrivateAttr(default=False)
 
 
 class TranscriptSegment(BaseModel):
@@ -264,8 +270,18 @@ class DomainProfile:
     last_block_vendor: str = ""
     last_seen: float = field(default_factory=time.time)
     rps: float = 0.75  # current adaptive rate, AIMD-controlled
+    item_fetches: int = 0
+    items_found: int = 0
+    store_platform: str = ""
 
     @property
     def block_rate(self) -> float:
         total = self.successes + self.blocks
         return self.blocks / total if total else 0.0
+
+    @property
+    def item_yield(self) -> float:
+        """Observed fraction of shopping detail fetches that produced priced offers."""
+        if self.item_fetches <= 0:
+            return 0.5  # uninformative prior for unseen hosts
+        return self.items_found / self.item_fetches
