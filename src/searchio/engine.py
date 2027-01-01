@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 from .config import Settings, get_settings
 from .errors import ConfigError, NotFound, ProviderError
-from .models import Doc, Item, Query, ResearchResult
+from .models import Doc, Item, PeopleResult, Query, ResearchResult
 from .net.ladder import Ladder
 from .providers.base import ProviderContext
 from .providers.facebook import FacebookMarketplace
@@ -807,6 +807,18 @@ class Engine:
         async for res in self.router.search_stream(q, allow_expensive=allow_expensive):
             yield res
 
+    async def find_people(
+        self, *, company: str = "", name: str = "", location: str = "",
+        limit: int = 10, locale: str = "", fresh: bool = False,
+    ) -> PeopleResult:
+        """Discover public profiles and verify identity/employment on each page."""
+        from .people import find_people
+
+        return await find_people(
+            self, company=company, name=name, location=location,
+            limit=limit, locale=locale, fresh=fresh,
+        )
+
     async def find_items(
         self, text: str, *, domains: list[str] | None = None, k: int = 10,
         use_browser: bool = False, locale: str = "", fresh: bool = False,
@@ -1029,8 +1041,18 @@ class Engine:
         """Retrieve one URL through the acquisition ladder."""
         return await self.ladder.fetch(url, **kw)
 
-    async def read(self, url: str) -> Doc:
-        """Fetch a URL and return it as a document with extracted markdown."""
+    async def read(
+        self, url: str, *, profile_depth: str = "summary",
+        max_pages: int | None = None, max_entries: int | None = None,
+    ) -> Doc:
+        """Fetch and extract a document; optionally deepen a public profile read."""
+        depth = " ".join((profile_depth or "summary").strip().lower().split())
+        if depth != "summary":
+            from .profiles import read_public_profile
+
+            return await read_public_profile(
+                self, url, depth=depth, max_pages=max_pages, max_entries=max_entries,
+            )
         thin = float(getattr(getattr(self, "s", None), "thin_read_memo_s", 0) or 0)
         if thin <= 0:
             return await self._read_walled(url)

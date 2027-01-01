@@ -2681,16 +2681,28 @@ def doc_from_fetch(url: str, html: str, *, source: str = "", snippet: str = "") 
     s = get_settings()
     title = title_of(html)
 
-    # Fast path 1: YouTube list & X pages carry all useful content in structured
-    # script payloads; skip trafilatura + listing scan when the site reader succeeds.
-    if getattr(s, "extract_youtube_lists", False) or getattr(s, "extract_x_posts", False):
-        from .sitedata import is_x, is_youtube_list, site_text
+    # Fast path 1: YouTube, X and LinkedIn carry useful content in structured
+    # payloads; skip trafilatura + listing scan when the site reader succeeds.
+    if (getattr(s, "extract_youtube_lists", False) or getattr(s, "extract_x_posts", False)
+            or getattr(s, "extract_linkedin_profiles", False)):
+        from .sitedata import is_linkedin_profile, is_x, is_youtube_list, site_text
 
-        if (getattr(s, "extract_youtube_lists", False) and is_youtube_list(url) and "ytInitialData" in html) \
-                or (getattr(s, "extract_x_posts", False) and is_x(url)):
-            got = site_text(url, html, "", s)
+        linkedin = bool(getattr(s, "extract_linkedin_profiles", False) and is_linkedin_profile(url))
+        if ((getattr(s, "extract_youtube_lists", False) and is_youtube_list(url) and "ytInitialData" in html)
+                or (getattr(s, "extract_x_posts", False) and is_x(url)) or linkedin):
+            record = {}
+            if linkedin:
+                # People search consumes the same focal-person extraction as the
+                # readable page. Parse once and retain only typed public fields;
+                # never reconstruct employment by guessing from Markdown.
+                from .sitedata import linkedin_profile_data
+
+                got, record = linkedin_profile_data(html, url)
+            else:
+                got = site_text(url, html, "", s)
             if got:
-                return Doc(url=url, title=title, snippet=snippet, text=got, source=source)
+                return Doc(url=url, title=title, snippet=snippet, text=got, source=source,
+                           meta={"linkedin_profile": record} if record else {})
 
     # Fast path 2: heavy catalog/search listing pages (AutoTrader, Cars.com,
     # Zillow, Airbnb, ...) spend ~500-1500 ms inside trafilatura only to yield
@@ -2714,7 +2726,8 @@ def doc_from_fetch(url: str, html: str, *, source: str = "", snippet: str = "") 
             )
 
     text = to_markdown(html, url)
-    if getattr(s, "extract_youtube_lists", False) or getattr(s, "extract_x_posts", False):
+    if (getattr(s, "extract_youtube_lists", False) or getattr(s, "extract_x_posts", False)
+            or getattr(s, "extract_linkedin_profiles", False)):
         from .sitedata import site_text
 
         text = site_text(url, html, text, s)

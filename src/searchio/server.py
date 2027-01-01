@@ -61,7 +61,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="searchio",
-    version="0.6.1",
+    version="0.7.0",
     description="LLM-assisted search over a blocking-resistant acquisition ladder.",
     lifespan=lifespan,
 )
@@ -410,6 +410,39 @@ async def items(
     return {"query": q, "count": len(found), "items": [i.model_dump() for i in found]}
 
 
+@app.get("/people")
+async def people(
+    company: str = QueryParam("", max_length=200, description="Current employer to verify."),
+    name: str = QueryParam("", max_length=200, description="Optional person's full or partial name."),
+    location: str = QueryParam("", max_length=200, description="Optional public-profile location filter."),
+    limit: int = QueryParam(10, ge=1, le=20),
+    locale: str = QueryParam("", max_length=35),
+    fresh: bool = QueryParam(False, description="Bypass provider and page caches."),
+    request: Request = None,
+) -> dict:
+    """Discover public profiles; employment comes from each profile, not its SERP snippet."""
+    eng = engine()
+    try:
+        found = await _run_cancellable(request, eng.find_people(
+            company=company.strip(), name=name.strip(), location=location.strip(),
+            limit=limit, locale=locale.strip(), fresh=fresh,
+        ))
+    except (SearchioError, ValidationError) as exc:
+        raise _http_error(exc) from exc
+    if not found.people and not found.providers_used \
+            and (found.providers_failed or found.providers_skipped):
+        raise HTTPException(503, {
+            "error": "all providers failed" if found.providers_failed else "all providers cooling down",
+            "providers_failed": found.providers_failed,
+            "providers_skipped": found.providers_skipped,
+        })
+    if not found.people and found.candidates_read \
+            and len(found.failures) == found.candidates_read:
+        raise HTTPException(502, {"error": "all candidate profile reads failed",
+                                  "failures": found.failures})
+    return found.model_dump()
+
+
 @app.get("/marketplace")
 async def marketplace(
     q: str = QueryParam(..., min_length=1, max_length=2000),
@@ -469,8 +502,20 @@ async def read(url: str = QueryParam(..., max_length=4096,
                session: str = QueryParam("", max_length=64, pattern=r"^[A-Za-z0-9_.:@-]*$",
                                          description="Tenant/session id: cookies banked by "
                                                      "reads with this id never ride on another's."),
+               profile_depth: str = QueryParam("summary", max_length=16,
+                                               description="LinkedIn depth: summary | public_full."),
+               profile_pages: int = QueryParam(None, ge=1, le=20,
+                                               description="public_full total page cap, including base."),
+               profile_entries: int = QueryParam(None, ge=1, le=200,
+                                                 description="public_full merged entries per section."),
                request: Request = None) -> dict:
     eng = engine()
+    depth = profile_depth.strip().lower()
+    if depth != "summary":
+        if session:
+            raise HTTPException(400, "public_full is an anonymous public-page read; omit session")
+        return await _read_doc(eng, url, request, profile_depth=depth,
+                               max_pages=profile_pages, max_entries=profile_entries)
     if getattr(getattr(eng, "s", None), "read_via_engine", False) and not session:
         return await _read_doc(eng, url, request)
     task = asyncio.ensure_future(eng.ladder.fetch(url, session=session))
@@ -490,16 +535,17 @@ async def read(url: str = QueryParam(..., max_length=4096,
         if watcher is not None:
             watcher.cancel()
 
-    from .extract import title_of, to_markdown
+    from .extract import doc_from_fetch
 
+    # Keep tenant-specific transport, but use the same structured readers as
+    # Engine.read. A session must not turn X posts back into visible chrome.
+    final = res.final_url or url
     cut = int(getattr(getattr(eng, "s", None), "read_offloop_bytes", 32768) or 0)
     if cut > 0 and len(res.body) >= cut:
-        title, text = await asyncio.to_thread(
-            lambda: (title_of(res.body), to_markdown(res.body, url))
-        )
+        doc = await asyncio.to_thread(doc_from_fetch, final, res.body)
     else:
-        title = title_of(res.body)
-        text = to_markdown(res.body, url)
+        doc = doc_from_fetch(final, res.body)
+    title, text = doc.title, doc.text
 
     return {
         "url": res.final_url or url,
@@ -518,13 +564,19 @@ async def read(url: str = QueryParam(..., max_length=4096,
 _VIA_TIER = {"http": 0, "impersonate": 1, "browser": 2}
 
 
-async def _read_doc(eng, url: str, request: Request | None) -> dict:
+async def _read_doc(
+    eng, url: str, request: Request | None, *, profile_depth: str = "summary",
+    max_pages: int | None = None, max_entries: int | None = None,
+) -> dict:
     """/read through Engine.read (the MCP tool's path): lean reads,
     markdown negotiation, the redirect memo, the PDF budget. Same keys."""
     import time as _time
 
     t0 = _time.monotonic()
-    task = asyncio.ensure_future(eng.read(url))
+    options = {}
+    if profile_depth != "summary":
+        options = {"profile_depth": profile_depth, "max_pages": max_pages, "max_entries": max_entries}
+    task = asyncio.ensure_future(eng.read(url, **options))
     watcher = asyncio.ensure_future(_until_disconnect(request, task)) if request is not None else None
     try:
         doc = await task
@@ -536,7 +588,7 @@ async def _read_doc(eng, url: str, request: Request | None) -> dict:
         if watcher is not None:
             watcher.cancel()
     via = doc.fetched_via or ""
-    return {
+    out = {
         "url": doc.url or url,
         "status": 200,
         "tier": _VIA_TIER.get(via.split("+", 1)[0].split(":", 1)[0], 0),
@@ -546,6 +598,11 @@ async def _read_doc(eng, url: str, request: Request | None) -> dict:
         "title": doc.title,
         "text": doc.text,
     }
+    if "profile_depth" in doc.meta:
+        # Deep-read provenance is part of the answer: a partial detail crawl
+        # must not look like a complete profile merely because the base worked.
+        out["meta"] = doc.meta
+    return out
 
 
 @app.get("/transcript")

@@ -99,7 +99,8 @@ class Settings(BaseSettings):
             positive(n)
         if self.deep_search_render.strip().lower() not in ("auto", "always", "never"):
             problems.append(f"deep_search_render must be auto|always|never, got {self.deep_search_render!r}")
-        for n in ("deep_search_max_pages", "deep_search_max_rows", "deep_search_detail_concurrency"):
+        for n in ("deep_search_max_pages", "deep_search_max_rows", "deep_search_detail_concurrency",
+                  "public_profile_max_pages", "public_profile_max_entries", "public_profile_concurrency"):
             at_least(n, 1)
         for n in ("deep_search_detail", "deep_search_page_delay_s", "deep_search_detail_delay_s"):
             at_least(n, 0)
@@ -883,6 +884,18 @@ class Settings(BaseSettings):
     #: 812 (post + 3 replies), script text gone; +3 ms. A search page is
     #: still a login form: that needs a session, not an extractor.
     extract_x_posts: bool = True
+    #: Public LinkedIn /in/ pages carry the person in JSON-LD plus semantic
+    #: profile sections. Read those instead of returning article/listing chrome.
+    extract_linkedin_profiles: bool = True
+    #: public_full follows only same-person detail/activity links present in the
+    #: base response. Caps include the base page and apply after section merging.
+    public_profile_max_pages: int = 10
+    public_profile_max_entries: int = 100
+    public_profile_concurrency: int = 2
+    #: After a public status URL's full read is refused with HTTP 403, use X's
+    #: public oEmbed representation for the focal post. Full conversations stay
+    #: preferred; the fallback explicitly states that replies are not included.
+    x_public_oembed_fallback: bool = True
     #: #232 A listing row carries the record's packages / option groups
     #: ("pkgs: FX4 Package; Utility Package"), and the listing block states
     #: the keyword the page URL filtered by. Records inside a streamed,

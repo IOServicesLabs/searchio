@@ -16,6 +16,7 @@ changes what the agent asked for: the Doc keeps the ORIGINAL url.
 from __future__ import annotations
 
 from . import _fastjson as _fjson
+import html as _html
 import json
 import re
 import urllib.parse
@@ -33,6 +34,10 @@ _CRATES = re.compile(r"^https?://crates\.io/crates/([A-Za-z0-9_\-]+)/?$")
 _NPM = re.compile(r"^https?://(?:www\.)?npmjs\.com/package/((?:@[A-Za-z0-9_.\-]+/)?[A-Za-z0-9_.\-]+)/?$")
 _GH_ISSUE = re.compile(
     r"^https?://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)/(?:issues|pull)/([0-9]+)/?(?:[?#].*)?$")
+_X_STATUS = re.compile(
+    r"^https?://(?:(?:www|mobile)\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]+)/status/([0-9]+)(?:[/?#].*)?$",
+    re.I,
+)
 _RFC = re.compile(r"^https?://(?:www\.rfc-editor\.org/rfc/rfc|datatracker\.ietf\.org/doc/html/rfc"
                   r"|tools\.ietf\.org/html/rfc)([0-9]{1,5})(?:\.html)?/?(?:#.*)?$")
 _GH_RELEASES = re.compile(
@@ -311,6 +316,48 @@ def _github_issue(url: str):
         return f"{issue['title']} - {owner}/{repo}#{num}", "\n\n".join(p for p in parts if p)
 
     return lean, build
+
+
+def x_oembed_fallback(url: str):
+    """A public X status URL -> X's public oEmbed representation.
+
+    This is a refusal fallback, not the normal lean target: oEmbed supplies
+    the focal post but no replies, so the full conversation read stays first.
+    """
+    m = _X_STATUS.match(url)
+    if not m:
+        return None
+    handle, pid = m.groups()
+    canonical = f"https://x.com/{handle}/status/{pid}"
+    api = "https://publish.x.com/oembed?" + urllib.parse.urlencode({
+        "url": canonical,
+        "hide_thread": "false",
+    })
+
+    def build(body: str):
+        try:
+            data = _fjson.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("type") != "rich":
+            return None
+        if data.get("provider_name") not in ("X", "Twitter"):
+            return None
+        returned = _X_STATUS.match(str(data.get("url") or ""))
+        if returned is None or returned.group(2) != pid:
+            return None
+        markup = data.get("html")
+        if not isinstance(markup, str) or "twitter-tweet" not in markup:
+            return None
+        author = str(data.get("author_name") or handle).strip() or handle
+        # The marker is consumed by sitedata.x_posts_text, which appends the
+        # partial-coverage disclosure instead of implying replies were empty.
+        title = f"{author} on X"
+        page = (f"<html><head><title>{_html.escape(title)}</title></head>"
+                f"<body>{markup}</body></html>\n<!-- searchio:x-oembed -->")
+        return title, page
+
+    return api, build
 
 
 def _github_tree(url: str):

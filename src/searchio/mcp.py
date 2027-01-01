@@ -590,6 +590,32 @@ def build_server() -> "FastMCP":
                 "items": [_to_jsonable(i) for i in items]}
 
     @mcp.tool()
+    async def search_people(
+        company: str = "", name: str = "", location: str = "",
+        limit: int = 10, locale: str = "",
+    ) -> dict:
+        """Find public LinkedIn profiles by company, name, and location.
+
+        Search results are candidates only: returned rows are confirmed against
+        each focal profile's own public identity and current-role fields. A
+        company filter excludes profiles without explicit employer evidence.
+        The bounded result is not company headcount or a private connection graph.
+
+        Args:
+            company: Current employer to verify, e.g. "DeepLearning.AI".
+            name: Optional person's name, e.g. "Andrew Ng".
+            location: Optional city/region/country stated by the public profile.
+            limit: Maximum verified profiles to return (1-20).
+            locale: Search language/market, e.g. en-US or de-DE.
+        """
+        eng = await _engine()
+        found = await _guarded("search_people", eng.find_people(
+            company=company.strip(), name=name.strip(), location=location.strip(),
+            limit=limit, locale=locale.strip(),
+        ))
+        return _to_jsonable(found)
+
+    @mcp.tool()
     async def search_local(query: str, city: str = "", k: int = 20) -> dict:
         """Facebook Marketplace classifieds near a city (browser-backed).
 
@@ -681,7 +707,9 @@ def build_server() -> "FastMCP":
 
     @mcp.tool()
     async def read_url(url: str, offset: int = 0, max_chars: int = 0,
-                       focus: str = "") -> dict:
+                       focus: str = "", profile_depth: str = "summary",
+                       profile_pages: int | None = None,
+                       profile_entries: int | None = None) -> dict:
         """Fetch one URL through the blocking-resistant acquisition ladder.
 
         Escalates plain HTTP -> TLS impersonation -> stealth browser as the
@@ -694,9 +722,17 @@ def build_server() -> "FastMCP":
             max_chars: Return at most this many characters of text (0 = all).
             focus: Return only the paragraphs matching these words, each
                 prefixed with its ``[@offset]`` in the full text.
+            profile_depth: LinkedIn summary or public_full. public_full follows
+                same-person public detail/activity links present in the response.
+            profile_pages: public_full total page cap including base (1-20).
+            profile_entries: public_full merged entries per section (1-200).
         """
         eng = await _engine()
-        doc = await _guarded("read_url", eng.read(url.strip()))
+        options = {}
+        if profile_depth.strip().lower() != "summary":
+            options = {"profile_depth": profile_depth, "max_pages": profile_pages,
+                       "max_entries": profile_entries}
+        doc = await _guarded("read_url", eng.read(url.strip(), **options))
         out = _to_jsonable(doc)
         if offset or max_chars or focus.strip():
             from .paging import focus_passages, window

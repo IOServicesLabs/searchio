@@ -337,13 +337,14 @@ class TestSwarmReadKnobs:
         text, _ = await ToolBridge(eng).dispatch("read_page", {"url": "https://a.example/1"})
         assert "Links on this page:\n- The cited source -- https://a.example/cited" in text
 
-    def test_the_schema_grows_only_when_paging_is_on(self, settings):
+    def test_schema_adds_paging_only_when_enabled(self, settings):
         set_settings(settings)
+        profile_keys = {"url", "profile_depth", "profile_pages", "profile_entries"}
         props = next(t for t in tool_defs() if t["name"] == "read_page")["input_schema"]["properties"]
-        assert set(props) == {"url"}
+        assert set(props) == profile_keys
         settings.read_paging = True
         props = next(t for t in tool_defs() if t["name"] == "read_page")["input_schema"]["properties"]
-        assert set(props) == {"url", "offset", "focus"}
+        assert set(props) == profile_keys | {"offset", "focus"}
 
 
 class _Bridge:

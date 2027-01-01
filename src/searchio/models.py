@@ -109,6 +109,56 @@ class Item(BaseModel):
         return _domain_of_url(self.url)
 
 
+class PersonRole(BaseModel):
+    """One current role stated by a public profile, not inferred from a snippet."""
+
+    title: str = ""
+    company: str = ""
+    dates: str = ""
+    location: str = ""
+    current: bool = True
+
+
+class PublicPerson(BaseModel):
+    """A public profile discovered by people search and confirmed by its own page."""
+
+    name: str
+    headline: str = ""
+    location: str = ""
+    current_title: str = ""
+    current_company: str = ""
+    current_roles: list[PersonRole] = Field(default_factory=list)
+    matched_company: str = ""
+    profile_url: str
+    source_url: str = ""
+    verified_company_match: bool | None = None
+    verified_name_match: bool | None = None
+    fetched_via: str = ""
+    discovery_sources: list[str] = Field(default_factory=list)
+
+
+class PeopleResult(BaseModel):
+    """Public people-search results plus explicit coverage and acquisition gaps."""
+
+    company: str = ""
+    name: str = ""
+    location: str = ""
+    count: int = 0
+    people: list[PublicPerson] = Field(default_factory=list)
+    search_queries: list[str] = Field(default_factory=list)
+    providers_used: list[str] = Field(default_factory=list)
+    providers_failed: dict[str, str] = Field(default_factory=dict)
+    providers_skipped: dict[str, str] = Field(default_factory=dict)
+    candidates_discovered: int = 0
+    candidates_read: int = 0
+    candidates_excluded: dict[str, int] = Field(default_factory=dict)
+    failures: list[dict[str, str]] = Field(default_factory=list)
+    omissions: list[str] = Field(default_factory=list)
+    partial: bool = False
+    coverage: str = "publicly discovered profiles; not a complete company headcount"
+    elapsed_ms: int = 0
+
+
 class Query(BaseModel):
     """One search request as providers see it."""
 

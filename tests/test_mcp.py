@@ -22,13 +22,13 @@ def server():
 
 
 class TestToolSurface:
-    async def test_twelve_tools_exposed(self, server):
+    async def test_expected_tools_exposed(self, server):
         # The form tools are absent on purpose: they register only with
         # forms_enabled (tests/test_surfaces_warm_forms.py).
         tools = {t.name: t for t in await server.list_tools()}
         assert set(tools) == {
             "search", "search_and_read", "search_many", "read_many", "search_items",
-            "search_local", "youtube_transcript",
+            "search_people", "search_local", "youtube_transcript",
             "read_url", "research", "stats", "session_pool", "deep_search",
             "site_login",  # Site login
         }

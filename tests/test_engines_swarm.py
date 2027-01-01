@@ -940,7 +940,7 @@ def test_tool_definitions_are_well_formed():
     names = {d["name"] for d in defs}
     assert names == {
         "web_search", "search_and_read", "read_page", "read_page_rendered",
-        "find_items", "submit_report",
+        "find_people", "find_items", "submit_report",
     }
     for d in defs:
         schema = d["input_schema"]

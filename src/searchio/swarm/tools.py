@@ -19,7 +19,7 @@ import json
 from typing import Any
 
 from ..errors import TransientError
-from ..extract import to_markdown
+from ..extract import doc_from_fetch
 from ..models import Citation, Doc, Finding, Item, WorkerReport
 
 #: Hard cap on page text handed back to a model, in characters.
@@ -45,6 +45,22 @@ _PAGING_SCHEMA = {
     },
 }
 _PAGING_PROPS: dict = {}
+_PROFILE_PROPS = {
+    "profile_depth": {
+        "type": "string",
+        "enum": ["summary", "public_full"],
+        "description": ("LinkedIn only: public_full follows same-person public detail/activity "
+                        "links returned by the base profile. No login-only content is inferred."),
+    },
+    "profile_pages": {
+        "type": "integer",
+        "description": "public_full total page cap including the base profile, 1-20 (default 10).",
+    },
+    "profile_entries": {
+        "type": "integer",
+        "description": "public_full merged entries per section, 1-200 (default 100).",
+    },
+}
 
 
 def tool_defs() -> list[dict]:
@@ -169,6 +185,7 @@ def tool_defs() -> list[dict]:
                 "properties": {
                     "url": {"type": "string", "description": "Absolute http(s) URL."},
                     **paging_props,
+                    **_PROFILE_PROPS,
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -192,6 +209,28 @@ def tool_defs() -> list[dict]:
                     "url": {"type": "string", "description": "Absolute http(s) URL."},
                 },
                 "required": ["url"],
+                "additionalProperties": False,
+            },
+            "strict": True,
+        },
+        {
+            "name": "find_people",
+            "description": (
+                "Find public LinkedIn profiles by current company, with optional name and "
+                "location filters. Every returned person is confirmed on the focal profile's "
+                "own page; SERP snippets never verify employment. Bounded public discovery, "
+                "not company headcount or private connection lookup."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "company": {"type": "string", "description": "Current employer to verify."},
+                    "name": {"type": "string", "description": "Optional person's name."},
+                    "location": {"type": "string", "description": "Optional public location filter."},
+                    "limit": {"type": "integer", "description": "Maximum verified profiles, 1-20."},
+                    "locale": {"type": "string", "description": "Optional search locale such as en-US."},
+                },
+                "required": ["company"],
                 "additionalProperties": False,
             },
             "strict": True,
@@ -319,6 +358,8 @@ class ToolBridge:
                 return await self._read_page(args)
             if name == "read_page_rendered":
                 return await self._read_page(args, rendered=True)
+            if name == "find_people":
+                return await self._find_people(args), False
             if name == "find_items":
                 return await self._find_items(args), False
             if name == "submit_report":
@@ -458,14 +499,16 @@ class ToolBridge:
             return "Invalid URL: must be absolute http(s).", True
         from ..config import get_settings
 
+        depth = str(args.get("profile_depth") or "summary").strip().lower()[:16]
+        deep_profile = depth != "summary" and not rendered
         s = getattr(self.engine, "s", None) or get_settings()
         paging = bool(getattr(s, "read_paging", False))
         want_links = bool(getattr(s, "read_links", False))
-        via_engine = (bool(getattr(s, "swarm_read_via_engine", False)) and not rendered
-                      and hasattr(self.engine, "read"))
+        via_engine = (deep_profile or (bool(getattr(s, "swarm_read_via_engine", False)) and not rendered
+                      and hasattr(self.engine, "read")))
         res = None
         read_doc = None
-        if not rendered and self.shared_reads is not None and url in self.shared_reads:
+        if not deep_profile and not rendered and self.shared_reads is not None and url in self.shared_reads:
             read_doc = self.shared_reads[url]
         try:
             if read_doc is not None:
@@ -476,7 +519,14 @@ class ToolBridge:
                 # listings, and the cache entry the search's prefetch wrote
                 # (a bare ladder fetch asked for a different variant and
                 # downloaded the page a second time).
-                read_doc = await self.engine.read(url)
+                options = {}
+                if deep_profile:
+                    options = {
+                        "profile_depth": depth,
+                        "max_pages": args.get("profile_pages"),
+                        "max_entries": args.get("profile_entries"),
+                    }
+                read_doc = await self.engine.read(url, **options)
             else:
                 # rendered=True forces tier 2: the tool's contract IS a browser
                 # pass. Letting a cheap tier answer re-serves the exact shell the
@@ -505,10 +555,11 @@ class ToolBridge:
         else:
             cut = int(getattr(s, "read_offloop_bytes", 32768) or 0)
             body = res.body or ""
+            final = res.final_url or url
             if cut > 0 and len(body) >= cut:
-                text = await asyncio.to_thread(to_markdown, body, url)
+                text = (await asyncio.to_thread(doc_from_fetch, final, body)).text
             else:
-                text = to_markdown(body, url)
+                text = doc_from_fetch(final, body).text
             via = f"{res.via} (tier {res.tier})"
             if res.rendered:
                 via += ", full-browser render"
@@ -523,8 +574,11 @@ class ToolBridge:
         doc = self.seen_docs.get(url) or Doc(url=url, source="read_page")
         doc.text = text
         doc.fetched_via = via
+        if read_doc is not None:
+            doc.title = read_doc.title or doc.title
+            doc.meta.update(read_doc.meta)
         self.seen_docs[url] = doc
-        if self.shared_reads is not None and url not in self.shared_reads and text:
+        if not deep_profile and self.shared_reads is not None and url not in self.shared_reads and text:
             self.shared_reads[url] = doc.model_copy()
         header = f"[{url}] fetched via {via}"
         out = ""
@@ -583,6 +637,43 @@ class ToolBridge:
                 "read_page_rendered on the same URL.]"
             )
         return out, False
+
+    async def _find_people(self, args: dict) -> str:
+        found = await self.engine.find_people(
+            company=str(args.get("company", ""))[:200],
+            name=str(args.get("name", ""))[:200],
+            location=str(args.get("location", ""))[:200],
+            limit=max(1, min(int(args.get("limit") or 10), 20)),
+            locale=str(args.get("locale") or "")[:35],
+        )
+        for person in found.people:
+            url = person.source_url or person.profile_url
+            role = " · ".join(v for v in (person.current_title, person.current_company) if v)
+            self.seen_docs[url] = Doc(
+                url=url, title=person.name, snippet=role, text=f"# {person.name}\n\n{role}",
+                source="find_people", fetched_via=person.fetched_via,
+            )
+        lines = [
+            f"{found.count} verified public profiles ({found.candidates_read} candidates read; "
+            "bounded public discovery, not company headcount):"
+        ]
+        for i, person in enumerate(found.people, 1):
+            role = " · ".join(v for v in (person.current_title, person.current_company) if v)
+            lines.append(
+                f"{i}. {person.name}\n   {role or 'No current role publicly stated'}\n"
+                f"   {person.location or 'Location not publicly stated'}\n"
+                f"   {person.profile_url}\n   ✓ current employer confirmed on profile: "
+                f"{person.matched_company}"
+            )
+        if not found.people:
+            lines.append("No profiles passed all identity, location, and current-employer checks.")
+        if found.candidates_excluded:
+            lines.append(f"Excluded: {found.candidates_excluded}")
+        if found.failures:
+            lines.append(f"Read failures: {len(found.failures)}; the result is partial, not an empty web.")
+        for note in found.omissions:
+            lines.append(note)
+        return "\n".join(lines)
 
     async def _find_items(self, args: dict) -> str:
         from ..errors import ProviderError

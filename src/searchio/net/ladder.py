@@ -1817,12 +1817,24 @@ class Ladder:
                 # A climb that ended without content AFTER a wall counts too:
                 # _climb names the wall the rescue browser was launched over.
                 blk = exc if isinstance(exc, Blocked) else getattr(exc, "superseded_block", None)
+
+                async def public_fallback() -> FetchResult | None:
+                    if blk is not None:
+                        return await self._x_public_oembed(url, blk, started)
+                    return None
+
                 if blk is None or not self._warm_rescues(blk, ceiling, force_tier):
+                    recovered = await public_fallback()
+                    if recovered is not None:
+                        return recovered
                     raise
                 esc = list(getattr(blk, "escalations", None) or [f"blocked:{blk.reason}"])
                 res = await self._warm_pass(url, dom, started=started, use_cache=use_cache,
                                             rendered=rendered, esc=esc, paid=True)
                 if res is None:
+                    recovered = await public_fallback()
+                    if recovered is not None:
+                        return recovered
                     raise
             if getattr(self.s, "addrset_tier_memo", False) and not res.from_cache:
                 self._addrset_learn(url, res)
@@ -1835,6 +1847,54 @@ class Ladder:
         finally:
             if cond_tok is not None:
                 COND_HEADERS.reset(cond_tok)
+
+    async def _x_public_oembed(self, url: str, exc: Blocked, started: float) -> FetchResult | None:
+        """Recover a refused public status through X's own oEmbed endpoint.
+
+        Full-page acquisition (and any eligible warm identity) runs first.
+        This path is anonymous even when the refused read was tenant-scoped,
+        and never turns an oEmbed failure into a different terminal error.
+        """
+        if exc.status != 403 or not getattr(self.s, "x_public_oembed_fallback", False):
+            return None
+        from ..leanread import x_oembed_fallback
+
+        candidate = x_oembed_fallback(url)
+        if candidate is None:
+            return None
+        api, build = candidate
+        # A tenant's cookies must not ride an anonymous recovery request.
+        tok = _FETCH_SESSION.set(self.session_id)
+        try:
+            res = await self.fetch(api, max_tier=1)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- the original refusal remains authoritative
+            return None
+        finally:
+            _FETCH_SESSION.reset(tok)
+        if res.status != 200:
+            return None
+        try:
+            built = build(res.body or "")
+        except Exception:  # noqa: BLE001 -- malformed upstream data is a miss
+            return None
+        if built is None:
+            return None
+        _title, markup = built
+        esc = list(getattr(exc, "escalations", None) or ()) + ["x_public_oembed"]
+        return FetchResult(
+            url=url,
+            final_url=url,
+            status=200,
+            body=markup,
+            content_type="text/html; charset=utf-8",
+            tier=res.tier,
+            via=f"{res.via}+x-oembed",
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            escalations=esc,
+            rendered=False,
+        )
 
     async def _climb(self, url, dom, ceiling, rinfo, *, max_tier, force_tier, use_cache,
                      referer, rendered, started, cond_stale):

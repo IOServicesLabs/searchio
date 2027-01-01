@@ -248,6 +248,64 @@ def items(
 
 
 @app.command()
+def people(
+    company: str = typer.Option("", "--company", "-c", help="Current employer to verify."),
+    name: str = typer.Option("", "--name", "-n", help="Optional person's name."),
+    location: str = typer.Option("", "--location", "-l", help="Optional public-profile location filter."),
+    limit: int = typer.Option(10, "--limit", "-k", min=1, max=20),
+    locale: str = typer.Option("", "--locale", help="Search locale, e.g. en-US or de-DE."),
+    max_tier: int = typer.Option(None, "--max-tier", help="0=http 1=+TLS-impersonation 2=+browser"),
+    no_cache: bool = typer.Option(False, "--no-cache"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find public LinkedIn profiles and verify current roles on each profile."""
+    if not company.strip() and not name.strip():
+        err_console.print("[bold red]invalid:[/] give --company or --name")
+        raise typer.Exit(2)
+    s = _settings(max_tier, no_cache)
+
+    async def go():
+        async with Engine(s) as eng:
+            found = await eng.find_people(
+                company=company, name=name, location=location, limit=limit,
+                locale=locale, fresh=no_cache,
+            )
+            if json_out:
+                _emit_json(jsonlib.dumps(found.model_dump(), default=str))
+                return
+            if not found.people:
+                reasons = {**found.providers_failed, **found.providers_skipped}
+                if reasons and not found.providers_used:
+                    err_console.print("[bold red]error:[/] all providers failed or cooling down: "
+                                      + "; ".join(f"{n}: {e}" for n, e in reasons.items()))
+                    raise typer.Exit(1)
+                if found.failures and len(found.failures) == found.candidates_read:
+                    err_console.print("[bold red]error:[/] all candidate profile reads failed")
+                    raise typer.Exit(1)
+                console.print("[yellow]No matching verified public profiles.[/]")
+            else:
+                table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+                table.add_column("Person")
+                table.add_column("Current role")
+                table.add_column("Location")
+                for person in found.people:
+                    role = " · ".join(v for v in (person.current_title, person.current_company) if v)
+                    table.add_row(
+                        f"[bold]{_esc(person.name)}[/]\n[blue]{person.profile_url}[/]",
+                        _esc(role or "Not publicly stated"),
+                        _esc(person.location or "—"),
+                    )
+                console.print(table)
+            foot = (f"{found.count} verified profiles · {found.candidates_read} reads · "
+                    f"{found.elapsed_ms}ms · providers: {', '.join(found.providers_used) or 'none'}")
+            console.print(f"[dim]{foot}[/]")
+            for note in found.omissions:
+                console.print(f"[yellow]{_esc(note)}[/]")
+
+    _run(go())
+
+
+@app.command()
 def marketplace(
     query: str = typer.Argument(..., help="What to look for."),
     city: str = typer.Option("", "--city", "-c",
@@ -306,19 +364,28 @@ def read(
     url: str = typer.Argument(..., help="URL to fetch and extract."),
     max_tier: int = typer.Option(None, "--max-tier"),
     chars: int = typer.Option(4000, "--chars", help="Characters of text to print."),
+    profile_depth: str = typer.Option("summary", "--profile-depth",
+                                      help="LinkedIn: summary | public_full."),
+    profile_pages: int = typer.Option(None, "--profile-pages", min=1, max=20,
+                                      help="Total pages for public_full, including the base profile."),
+    profile_entries: int = typer.Option(None, "--profile-entries", min=1, max=200,
+                                        help="Merged entries per section for public_full."),
 ) -> None:
     """Fetch one URL through the ladder and print its readable text."""
     s = _settings(max_tier, False)
 
     async def go():
         async with Engine(s) as eng:
-            if getattr(s, "read_via_engine", False):
+            if getattr(s, "read_via_engine", False) or profile_depth.strip().lower() != "summary":
                 # read_via_engine: the same Engine.read the MCP tool uses --
                 # lean reads, markdown negotiation, the redirect memo, the
                 # PDF budget -- instead of a bare ladder fetch + extraction.
                 t0 = time.monotonic()
                 try:
-                    doc = await eng.read(url)
+                    doc = await eng.read(
+                        url, profile_depth=profile_depth,
+                        max_pages=profile_pages, max_entries=profile_entries,
+                    )
                 except Blocked as exc:
                     err_console.print(f"[bold red]blocked[/] by {exc.vendor or 'unknown'}: {exc.reason}")
                     raise typer.Exit(1)
@@ -337,11 +404,12 @@ def read(
             except Blocked as exc:
                 err_console.print(f"[bold red]blocked[/] by {exc.vendor or 'unknown'}: {exc.reason}")
                 raise typer.Exit(1)
-            from .extract import to_markdown, title_of
+            from .extract import doc_from_fetch
 
-            text = to_markdown(res.body, url)
+            doc = doc_from_fetch(res.final_url or url, res.body)
+            text = doc.text
             console.print(Panel(
-                f"[bold]{_esc(title_of(res.body) or url)}[/]\n"
+                f"[bold]{_esc(doc.title or url)}[/]\n"
                 f"[dim]{_esc(res.final_url)}\ntier {res.tier} ({res.via}) · {res.status} · "
                 f"{res.elapsed_ms}ms · {len(text):,} chars"
                 + (f"\nescalations: {res.escalations}" if res.escalations else "") + "[/]",

@@ -16,13 +16,15 @@ not hold what it expects, so a caller keeps whatever it had.
 from __future__ import annotations
 
 import datetime as _dt
+from dataclasses import dataclass
 from . import _fastjson as _fjson
 import json
 import re
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 _MAX_VIDEOS = 60
 _MAX_POSTS = 40
+_MAX_PROFILE_ITEMS = 40
 
 # ── YouTube ────────────────────────────────────────────────────────────────
 
@@ -269,8 +271,58 @@ def _n(v) -> str:
         return ""
 
 
-def _x_post(tw: dict) -> tuple[str, str, int] | None:
-    """(post id, text block, created ms) for one post object."""
+@dataclass(frozen=True)
+class _XPost:
+    pid: str
+    block: str
+    created_ms: int = 0
+    handle: str = ""
+    parent: str = ""
+
+
+def _x_urls(node, depth: int = 0):
+    """URL entities, including the separate entity_set of a long post."""
+    if depth > 10:
+        return
+    if isinstance(node, dict):
+        if node.get("url") and node.get("expanded_url"):
+            yield node
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                yield from _x_urls(v, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _x_urls(v, depth + 1)
+
+
+def _x_media(tw: dict) -> list[dict]:
+    legacy = tw.get("legacy") or {}
+    entities = legacy.get("entities") or {}
+    extended = legacy.get("extended_entities") or {}
+    return [m for m in (
+        *(tw.get("media_entities2") or []),
+        *(entities.get("media") or []),
+        *(extended.get("media") or []),
+    ) if isinstance(m, dict)]
+
+
+def _x_without_media_links(text: str, media: list[dict]) -> str:
+    """Drop only wrappers known to be media, not every unresolved t.co link."""
+    spans = []
+    for m in media:
+        wrapper = str(m.get("url") or "")
+        if wrapper:
+            text = text.replace(wrapper, "")
+        idx = m.get("indices") or []
+        if len(idx) == 2 and all(isinstance(v, int) for v in idx):
+            spans.append(tuple(idx))
+    for start, end in sorted(spans, reverse=True):
+        if 0 <= start < end <= len(text) and re.fullmatch(r"https://t\.co/\w+", text[start:end]):
+            text = text[:start] + text[end:]
+    return text.strip()
+
+
+def _x_post(tw: dict) -> _XPost | None:
     det = tw.get("details") or {}
     text = str(det.get("full_text") or "")
     note = tw.get("note_tweet")
@@ -279,15 +331,17 @@ def _x_post(tw: dict) -> tuple[str, str, int] | None:
         for cand in _x_strings(note, "text"):
             if len(cand) > len(text):
                 text = cand
-    # t.co wrappers -> where they go; media wrappers say nothing.
-    for ent in tw.get("url_entities") or []:
-        if isinstance(ent, dict) and ent.get("url") and ent.get("expanded_url"):
+    legacy = tw.get("legacy") or {}
+    media = _x_media(tw)
+    # Entity indices address the pre-expansion text.
+    text = _x_without_media_links(text, media)
+    for root in (tw.get("url_entities"), legacy.get("entities"), note):
+        for ent in _x_urls(root):
             text = text.replace(str(ent["url"]), str(ent["expanded_url"]))
-    media = [m for m in (tw.get("media_entities2") or []) if isinstance(m, dict)]
-    text = re.sub(r"\s*https://t\.co/\w+", "", text).strip()
     user = (((tw.get("core") or {}).get("user_results") or {}).get("result") or {}).get("core") or {}
     name, handle = str(user.get("name") or ""), str(user.get("screen_name") or "")
     pid = str(tw.get("rest_id") or "")
+    parent = next(_x_strings(tw.get("reply_to_results"), "rest_id"), "")
     ms = det.get("created_at_ms")
     when = ""
     if isinstance(ms, (int, float)) and ms > 0:
@@ -307,7 +361,69 @@ def _x_post(tw: dict) -> tuple[str, str, int] | None:
     body = text + (f"\n  [{', '.join(kinds)} attached]" if kinds else "")
     link = f"https://x.com/{handle}/status/{pid}" if handle and pid else ""
     block = f"- {head}\n  " + body.replace("\n", "\n  ") + (f"\n  {link}" if link else "")
-    return pid or text[:80], block, int(ms) if isinstance(ms, (int, float)) else 0
+    return _XPost(pid or text[:80], block, int(ms) if isinstance(ms, (int, float)) else 0,
+                  handle=handle, parent=parent)
+
+
+def _x_dom_post(article) -> _XPost | None:
+    """Read a rendered post when X serves DOM instead of streamed Relay JSON.
+
+    Current logged-out pages use ``div[lang][dir=auto]`` for post text; older
+    pages expose the same text as ``data-testid=tweetText``. A status permalink
+    supplies the author and id, so neither the text nor a reply depends on CSS
+    class names or a particular post's wording.
+    """
+    handle = pid = when = ""
+    for a in article.css("a[href]"):
+        parts = [p for p in urlsplit(a.attributes.get("href") or "").path.split("/") if p]
+        if len(parts) < 3 or parts[1] != "status" or not parts[2].isdigit():
+            continue
+        if not pid:
+            handle, pid = parts[0], parts[2]
+        times = a.css("time")
+        label = (times[0].text(separator=" ", strip=True) if times
+                 else a.text(separator=" ", strip=True))
+        if label and label.lower() not in ("view media", "show more"):
+            when = label[:80]
+            if not pid:
+                handle, pid = parts[0], parts[2]
+            break
+    if not pid:
+        return None
+    name = ""
+    for a in article.css("a[href]"):
+        path = urlsplit(a.attributes.get("href") or "").path.rstrip("/")
+        if path.lower() != f"/{handle.lower()}":
+            continue
+        cand = a.text(separator=" ", strip=True)
+        if cand and cand != f"@{handle}" and len(cand) <= 100:
+            name = cand
+            break
+    if not name:
+        # oEmbed puts ``-- Display Name (@handle)`` in text, not a profile link.
+        m = re.search(r"[—–-]\s*([^()\n]+?)\s*\(@" + re.escape(handle) + r"\)",
+                      article.text(separator=" ", strip=True))
+        if m:
+            name = m.group(1).strip()
+    nodes = (article.css('[data-testid="tweetText"]')
+             or article.css('div[lang][dir="auto"], p[lang]'))
+    text = "\n\n".join(t for t in (n.text(separator=" ", strip=True) for n in nodes) if t)
+    media = article.css('img[src*="pbs.twimg.com/media/"], video')
+    counts = ""
+    for group in article.css('[role="group"][aria-label]'):
+        label = group.attributes.get("aria-label") or ""
+        found = re.findall(r"([\d,]+)\s+(replies|reply|reposts|repost|likes|like|quotes|quote|bookmarks|views|view)\b",
+                           label, re.I)
+        if found:
+            counts = ", ".join(f"{_n(n.replace(',', ''))} {kind.lower()}" for n, kind in found)
+            break
+    if not text and not media:
+        return None
+    who = f"{name} (@{handle})" if name else f"@{handle}"
+    head = " | ".join(x for x in (who, when, counts) if x)
+    body = text + ("\n  [media attached]" if media else "")
+    link = f"https://x.com/{handle}/status/{pid}"
+    return _XPost(pid, f"- {head}\n  " + body.replace("\n", "\n  ") + f"\n  {link}", handle=handle)
 
 
 def _x_strings(node, key: str, depth: int = 0):
@@ -324,12 +440,24 @@ def _x_strings(node, key: str, depth: int = 0):
             yield from _x_strings(v, key, depth + 1)
 
 
+def _x_quoted_ids(tw: dict) -> set[str]:
+    out = set()
+    for key in ("quoted_status_result", "quoted_status"):
+        for quoted in _x_walk(tw.get(key) or {}):
+            if quoted.get("rest_id"):
+                out.add(str(quoted["rest_id"]))
+    return out
+
+
 def x_posts_text(html: str, url: str = "") -> str:
-    """The posts (and, on a profile, the account) an X page was served with:
-    author, time, text, counts, link. "" when the page streamed none -- a
-    login wall, a search page."""
-    posts: dict[str, tuple[str, int]] = {}
+    """The posts and loaded replies an X page holds, from Relay data or its DOM.
+
+    An empty result means that neither representation contained a post (a login
+    wall, an empty search page, or a markup version not yet understood).
+    """
+    posts: dict[str, _XPost] = {}
     order: list[str] = []
+    quoted: set[str] = set()
     users: dict[str, dict] = {}
     user_sizes: dict[str, int] = {}
     for data in _x_payloads(html):
@@ -337,25 +465,34 @@ def x_posts_text(html: str, url: str = "") -> str:
             got = _x_post(tw)
             if got is None:
                 continue
-            pid, block, ms = got
+            quoted.update(_x_quoted_ids(tw))
             # The same post may arrive twice (a hero copy and a thread copy);
             # the fuller copy is kept, in first-seen order.
-            if pid not in posts:
-                order.append(pid)
-                posts[pid] = (block, ms)
-            elif len(block) > len(posts[pid][0]):
-                posts[pid] = (block, ms)
+            if got.pid not in posts:
+                order.append(got.pid)
+                posts[got.pid] = got
+            elif len(got.block) > len(posts[got.pid].block):
+                posts[got.pid] = got
         for u in _x_users(data):
             handle = str(u["core"]["screen_name"]).lower()
             sz = len(json.dumps(u))
             if sz > user_sizes.get(handle, 0):
                 users[handle] = u
                 user_sizes[handle] = sz
+    dom = not posts
+    if dom:
+        from selectolax.parser import HTMLParser
+
+        for article in HTMLParser(html).css("article, blockquote.twitter-tweet"):
+            got = _x_dom_post(article)
+            if got is not None and got.pid not in posts:
+                order.append(got.pid)
+                posts[got.pid] = got
     if not posts:
         return ""
     path = [p for p in (urlsplit(url).path or "").split("/") if p]
     out: list[str] = []
-    status_id = path[2] if len(path) >= 3 and path[1] == "status" else ""
+    status_id = path[2] if len(path) >= 3 and path[1].lower() == "status" else ""
     owner = users.get(path[0].lower()) if path else None
     if owner and not status_id:
         core = owner["core"]
@@ -369,17 +506,589 @@ def x_posts_text(html: str, url: str = "") -> str:
             if _n((owner.get("tweet_counts") or {}).get("tweets")) else "",
             str((owner.get("location") or {}).get("location") or "")) if x)
         out.append("\n".join(x for x in (line, bio, facts) if x))
+    def block(pid: str) -> str:
+        post = posts[pid]
+        if not post.parent or post.parent == status_id:
+            return post.block
+        parent = posts.get(post.parent)
+        who = f"@{parent.handle}" if parent is not None and parent.handle else f"post {post.parent}"
+        return post.block + f"\n  in reply to {who}"
+
     if status_id and status_id in posts:
-        out.append("## Post\n\n" + posts[status_id][0])
-        rest = [posts[p][0] for p in order if p != status_id]
-        if rest:
-            out.append("## Replies\n\n" + "\n".join(rest[:_MAX_POSTS]))
+        out.append("## Post\n\n" + posts[status_id].block)
+        rest = [p for p in order if p != status_id and p not in quoted]
+        if dom:
+            # A reply permalink can put ancestors BEFORE the focal post and
+            # its loaded replies after it. This markup has no parent ids, but
+            # the focal permalink still separates the two conversation sides.
+            focal = order.index(status_id)
+            earlier = [p for p in rest if order.index(p) < focal]
+            replies = [p for p in rest if order.index(p) > focal]
+            if earlier:
+                out.append("## Earlier in thread\n\n" + "\n".join(block(p) for p in earlier[:_MAX_POSTS]))
+            if replies:
+                out.append("## Replies\n\n" + "\n".join(block(p) for p in replies[:_MAX_POSTS]))
+        else:
+            ancestors: set[str] = set()
+            parent = posts[status_id].parent
+            while parent and parent in posts and parent not in ancestors:
+                ancestors.add(parent)
+                parent = posts[parent].parent
+            earlier = [p for p in rest if p in ancestors]
+            if earlier:
+                out.append("## Earlier in thread\n\n" + "\n".join(block(p) for p in earlier[:_MAX_POSTS]))
+            replies = {p for p in rest if posts[p].parent == status_id}
+            changed = True
+            while changed:
+                changed = False
+                for p in rest:
+                    if p not in replies and posts[p].parent in replies:
+                        replies.add(p)
+                        changed = True
+            rows = [p for p in rest if p in replies]
+            if rows:
+                out.append("## Replies\n\n" + "\n".join(block(p) for p in rows[:_MAX_POSTS]))
+            other = [p for p in rest if p not in ancestors and p not in replies]
+            if other:
+                out.append("## Other posts\n\n" + "\n".join(block(p) for p in other[:_MAX_POSTS]))
     else:
-        out.append("## Posts\n\n" + "\n".join(posts[p][0] for p in order[:_MAX_POSTS]))
-        if owner:
+        if status_id:
+            out.append("## Post\n\nThe requested post is not present in the page data returned by X.")
+        rows = [p for p in order if p not in quoted]
+        out.append("## Posts\n\n" + "\n".join(posts[p].block for p in rows[:_MAX_POSTS]))
+        if owner and re.search(r"Sign in to X|Log in with username or email|Continue with phone", html, re.I):
             out.append("Only the posts X serves to a signed-out visitor are listed; "
                        "the full timeline needs a signed-in session.")
+    if "<!-- searchio:x-oembed -->" in html:
+        out.append("Public X oEmbed fallback: only the focal post is included; replies are not "
+                   "part of this representation.")
+    if len(order) > _MAX_POSTS:
+        out.append(f"At most {_MAX_POSTS} posts are shown in each section; X returned {len(order)} "
+                   "in this response. More replies may require scrolling or a signed-in session.")
     return "\n\n".join(out)
+
+
+# ── LinkedIn public profiles ────────────────────────────────────────────────
+
+
+def is_linkedin_profile(url: str) -> bool:
+    """A personal public-profile URL, including LinkedIn's localized hosts."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    path = [p for p in parts.path.split("/") if p]
+    return ((host == "linkedin.com" or host.endswith(".linkedin.com"))
+            and len(path) == 2 and path[0].lower() == "in" and bool(path[1]))
+
+
+def _li_key(url: str) -> str:
+    try:
+        path = [p for p in urlsplit(url).path.split("/") if p]
+    except ValueError:
+        return ""
+    return "/".join(path[:2]).lower() if len(path) >= 2 and path[0].lower() == "in" else ""
+
+
+def linkedin_profile_detail_url(url: str, base_url: str) -> str:
+    """Canonical same-person public detail/activity URL, else ``""``.
+
+    The path shape is generic; the caller decides whether the base profile
+    actually linked to it. No endpoint is guessed from an account slug.
+    """
+    if not is_linkedin_profile(base_url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if (parts.scheme not in ("http", "https") or parts.username or parts.password
+                or parts.port not in (None, 443)):
+            return ""
+    except ValueError:
+        return ""
+    if not (host == "linkedin.com" or host.endswith(".linkedin.com")):
+        return ""
+    path = [p for p in parts.path.split("/") if p]
+    if len(path) != 4 or _li_key(url) != _li_key(base_url):
+        return ""
+    if path[2].lower() not in ("details", "recent-activity"):
+        return ""
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,60}", path[3], re.I) is None:
+        return ""
+    return f"https://{host}/" + "/".join(path) + "/"
+
+
+def _li_detail_links(root, base_url: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for anchor in root.css("a[href]"):
+        href = anchor.attributes.get("href") or ""
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+        candidate = linkedin_profile_detail_url(urljoin(base_url, href), base_url)
+        key = (urlsplit(candidate).path if candidate else "").casefold()
+        if candidate and key not in seen:
+            seen.add(key)
+            out.append(candidate)
+    return out
+
+
+def linkedin_detail_links(html: str, base_url: str) -> list[str]:
+    """Public detail/activity links explicitly present in a profile response."""
+    if not is_linkedin_profile(base_url):
+        return []
+    from selectolax.parser import HTMLParser
+
+    return _li_detail_links(HTMLParser(html), base_url)
+
+
+def _li_clean(value) -> str:
+    return " ".join(str(value or "").split()).strip()
+
+
+def _li_node_text(node) -> str:
+    return _li_clean(node.text(separator=" ", strip=True)) if node is not None else ""
+
+
+def _li_html(value) -> str:
+    """Schema.org descriptions carry <br> paragraph breaks and HTML entities."""
+    raw = str(value or "")
+    if not raw:
+        return ""
+    raw = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
+    raw = re.sub(r"</(?:p|div|li)>", "\n", raw, flags=re.I)
+    from selectolax.parser import HTMLParser
+
+    text = HTMLParser("<div>" + raw + "</div>").text()
+    return "\n".join(_li_clean(line) for line in text.splitlines() if _li_clean(line))
+
+
+def _li_typed(node: dict, kind: str) -> bool:
+    typ = node.get("@type") if isinstance(node, dict) else None
+    return typ == kind or isinstance(typ, list) and kind in typ
+
+
+def _li_graph(root) -> list[dict]:
+    """Top-level JSON-LD entities; nested authors are not focal profiles."""
+    out: list[dict] = []
+    for script in root.css('script[type="application/ld+json"]'):
+        try:
+            data = _fjson.loads(script.text() or "")
+        except (ValueError, TypeError):
+            continue
+        candidates = data if isinstance(data, list) else [data]
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            graph = candidate.get("@graph")
+            nodes = graph if isinstance(graph, list) else [candidate]
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                out.append(node)
+                main = node.get("mainEntity")
+                if _li_typed(node, "ProfilePage") and isinstance(main, dict):
+                    out.append(main)
+    return out
+
+
+def _li_person(graph: list[dict], url: str) -> dict:
+    people = [node for node in graph if _li_typed(node, "Person")]
+    key = _li_key(url)
+    for person in people:
+        for field in ("sameAs", "url", "mainEntityOfPage"):
+            value = person.get(field)
+            if isinstance(value, dict):
+                value = value.get("@id") or value.get("url")
+            if isinstance(value, str) and _li_key(value) == key:
+                return person
+    # A single person with no profile identifier is still safe. An explicit
+    # URL for somebody else is a conflict, not a reason to guess the focal person.
+    if len(people) != 1:
+        return {}
+    person = people[0]
+    for field in ("sameAs", "url", "mainEntityOfPage"):
+        value = person.get(field)
+        if isinstance(value, dict):
+            value = value.get("@id") or value.get("url")
+        if isinstance(value, str) and _li_key(value):
+            return {}
+    return person
+
+
+def _li_list(value) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _li_dates(role: dict, *, present: bool = False) -> str:
+    start = _li_clean(role.get("startDate"))
+    end = _li_clean(role.get("endDate"))
+    if start and end:
+        return f"{start} – {end}" if start != end else start
+    if start:
+        return f"{start} – Present" if present else start
+    return end
+
+
+def _li_row(parts, description: str = "", url: str = "") -> str:
+    values = [_li_clean(p) for p in parts]
+    row = "- " + " | ".join(v for v in values if v and v not in {"-", "–", "—"})
+    if description:
+        row += "\n  " + description.replace("\n", "\n  ")
+    if url and url not in row:
+        row += f"\n  {url}"
+    return row
+
+
+def _li_cap(rows: list[str], limit: int = _MAX_PROFILE_ITEMS) -> list[str]:
+    limit = max(1, int(limit))
+    if len(rows) <= limit:
+        return rows
+    return rows[:limit] + [
+        f"{len(rows) - limit} additional entries were present in this public response."
+    ]
+
+
+def _li_card(card, base_url: str) -> str:
+    def first(selectors: str):
+        node = card.css_first(selectors)
+        return _li_node_text(node)
+
+    title = first(".profile-section-card__title, .base-main-card__title, h3")
+    subtitle = first(".profile-section-card__subtitle, .base-main-card__subtitle, h4")
+    meta = []
+    for node in card.css(".profile-section-card__subtitle-meta, .profile-section-card__meta, "
+                         ".base-main-card__metadata, .date-range, time"):
+        parent = node.parent
+        if node.tag == "time" and parent is not None and "date-range" in (parent.attributes.get("class") or ""):
+            continue
+        value = _li_node_text(node)
+        if value and value not in meta and value not in (title, subtitle):
+            meta.append(value)
+    description = first(".profile-section-card__description, .base-main-card__description, "
+                        ".profile-section-card__content")
+    if not description:
+        # Current public cards use unclassed headings plus show-more-less text.
+        # Prefer the full representation when LinkedIn includes both variants.
+        for selector in (".show-more-less-text__text--full", ".show-more-less-text__text--less",
+                         ".show-more-less-text"):
+            description = first(selector)
+            if description:
+                break
+    description = re.sub(r"\s*(?:Show more|See more)\s*$", "", description, flags=re.I)
+    if not title:
+        # Some older cards have no heading classes. Keep their public text, but
+        # drop action-only rows and nested duplicates.
+        title = _li_node_text(card)
+    if not title or title.lower() in {"show more", "see more", "view profile"}:
+        return ""
+    link = card.css_first("h3 a[href], .profile-section-card__title a[href]") or card.css_first("a[href]")
+    href = (link.attributes.get("href") or "") if link is not None else ""
+    url = urljoin(base_url, href) if href and not href.startswith(("#", "javascript:")) else ""
+    try:
+        host = (urlsplit(url).hostname or "").lower() if url else ""
+        if host == "linkedin.com" or host.endswith(".linkedin.com"):
+            url = urlsplit(url)._replace(query="", fragment="").geturl()
+    except ValueError:
+        url = ""
+    return _li_row([title, subtitle, *meta], description, url)
+
+
+def _li_section(section, base_url: str, max_items: int = _MAX_PROFILE_ITEMS) -> str:
+    heading_node = section.css_first(".core-section-container__title, .aside-section-container__title, h2")
+    heading = _li_node_text(heading_node)
+    rows = []
+    cards = section.css("li.profile-section-card, li.base-main-card, li.base-card")
+    for card in cards:
+        row = _li_card(card, base_url)
+        if row and row not in rows:
+            rows.append(row)
+    if not rows:
+        # Skills, languages and older section layouts use bare list items.
+        for item in section.css("li"):
+            value = _li_node_text(item)
+            if value and value.lower() not in {"show more", "see more", "view profile"}:
+                row = "- " + value
+                if row not in rows:
+                    rows.append(row)
+    if not rows:
+        content = section.css_first(".core-section-container__content") or section
+        value = _li_node_text(content)
+        if heading and value.startswith(heading):
+            value = value[len(heading):].strip()
+        if value and not re.search(r"sign in|join now|password", value, re.I):
+            rows = [value]
+    if not rows:
+        return ""
+    return (f"## {heading}\n\n" if heading else "") + "\n".join(_li_cap(rows, max_items))
+
+
+def _li_is_education(org: dict) -> bool:
+    if any(_li_typed(org, kind) for kind in ("EducationalOrganization", "CollegeOrUniversity", "School")):
+        return True
+    url = _li_clean(org.get("url"))
+    try:
+        return urlsplit(url).path.lower().startswith("/school/")
+    except ValueError:
+        return False
+
+
+def _li_experience(person: dict) -> list[str]:
+    """JSON-LD fallback: current roles plus former employers, never schools.
+
+    LinkedIn uses ``alumniOf`` for both educational organizations and former
+    employers. The complete DOM experience section is preferred by the caller;
+    this fallback keeps those two graph populations correctly separated when
+    no usable DOM section was returned.
+    """
+    current = [org for org in _li_list(person.get("worksFor")) if isinstance(org, dict)]
+    former = [org for org in _li_list(person.get("alumniOf"))
+              if isinstance(org, dict) and not _li_is_education(org)]
+    titles = [_li_clean(v) for v in _li_list(person.get("jobTitle"))]
+    rows = []
+    for i, org in enumerate(current + former):
+        role = org.get("member") if isinstance(org.get("member"), dict) else {}
+        title = titles[i] if i < len(titles) else _li_clean(role.get("jobTitle") or role.get("roleName"))
+        row = _li_row(
+            [title, org.get("name"), _li_dates(role, present=i < len(current)), org.get("location")],
+            _li_html(role.get("description")), _li_clean(org.get("url")),
+        )
+        if row not in rows:
+            rows.append(row)
+    return rows
+
+
+def _li_education(person: dict) -> list[str]:
+    rows = []
+    for org in _li_list(person.get("alumniOf")):
+        if not isinstance(org, dict) or not _li_is_education(org):
+            continue
+        role = org.get("member") if isinstance(org.get("member"), dict) else {}
+        rows.append(_li_row(
+            [org.get("name"), _li_dates(role)], _li_html(role.get("description")), _li_clean(org.get("url"))
+        ))
+    return rows
+
+
+def _li_articles(graph: list[dict]) -> list[str]:
+    rows = []
+    for node in graph:
+        if not _li_typed(node, "Article"):
+            continue
+        title = _li_clean(node.get("headline") or node.get("name"))
+        url = _li_clean(node.get("url"))
+        if title or url:
+            row = _li_row([title, node.get("datePublished")], url=url)
+            if row not in rows:
+                rows.append(row)
+    return rows
+
+
+def _li_activity(graph: list[dict]) -> list[str]:
+    rows = []
+    for node in graph:
+        if not _li_typed(node, "DiscussionForumPosting"):
+            continue
+        author = node.get("author")
+        if isinstance(author, dict):
+            author = author.get("name")
+        elif isinstance(author, list):
+            author = ", ".join(_li_clean(a.get("name") if isinstance(a, dict) else a) for a in author)
+        row = _li_row(
+            [author, node.get("datePublished")], _li_html(node.get("text") or node.get("headline")),
+            _li_clean(node.get("url")),
+        )
+        if row != "- " and row not in rows:
+            rows.append(row)
+    return rows
+
+
+#: LinkedIn localizes the open-ended date on a current DOM role. worksFor is
+#: the fallback when no explicitly current DOM role was returned; former roles
+#: in alumniOf are never promoted to current employment.
+_LI_PRESENT = re.compile(
+    r"(?<![\w])(?:present|presente|aujourd['’]?hui|actualidad|atualmente|heute|"
+    r"attualmente|heden|nu|nå|obecnie|prezent|günümüz)(?![\w])", re.I
+)
+
+
+def _li_current_roles(sections: dict, person: dict) -> list[dict]:
+    """Structured current roles from the profile itself, never its SERP snippet."""
+    roles: list[dict] = []
+
+    def add(title, company, dates="", location=""):
+        title, company = _li_clean(title), _li_clean(company)
+        dates, location = _li_clean(dates), _li_clean(location)
+        if not company:
+            return
+        row = {"title": title, "company": company, "dates": dates,
+               "location": location, "current": True}
+        key = (title.casefold(), company.casefold(), dates.casefold())
+        if all((r["title"].casefold(), r["company"].casefold(), r["dates"].casefold()) != key
+               for r in roles):
+            roles.append(row)
+
+    section = sections.get("experience")
+    if section is not None:
+        for card in section.css("li.profile-section-card, li.base-main-card, li.base-card"):
+            title = _li_node_text(card.css_first(
+                ".profile-section-card__title, .base-main-card__title, h3"))
+            company = _li_node_text(card.css_first(
+                ".profile-section-card__subtitle, .base-main-card__subtitle, h4"))
+            meta = [_li_node_text(n) for n in card.css(
+                ".profile-section-card__subtitle-meta, .profile-section-card__meta, "
+                ".base-main-card__metadata, .date-range")]
+            date_text = " ".join(v for v in meta if v)
+            if _LI_PRESENT.search(date_text):
+                dates = _li_node_text(card.css_first(".date-range")) or date_text
+                add(title, company, dates)
+    if roles:
+        return roles
+
+    titles = [_li_clean(v) for v in _li_list(person.get("jobTitle"))]
+    for i, org in enumerate(_li_list(person.get("worksFor"))):
+        if not isinstance(org, dict):
+            continue
+        role = org.get("member") if isinstance(org.get("member"), dict) else {}
+        # An end date is explicit contrary evidence even if a producer mislabels
+        # the organization as worksFor.
+        if _li_clean(role.get("endDate")):
+            continue
+        title = titles[i] if i < len(titles) else _li_clean(role.get("jobTitle") or role.get("roleName"))
+        add(title, org.get("name"), _li_dates(role, present=True), org.get("location"))
+    return roles
+
+
+def linkedin_profile_data(
+    html: str, url: str = "", *, max_items: int = _MAX_PROFILE_ITEMS,
+) -> tuple[str, dict]:
+    """Render a public profile and return its typed discovery fields together.
+
+    Only the requested ``/in/`` profile is accepted. Related profiles, sign-in
+    dialogs and generic listing rows are deliberately excluded. Missing or
+    sign-in-only fields are never inferred from search snippets.
+    """
+    if not is_linkedin_profile(url):
+        return "", {}
+    from selectolax.parser import HTMLParser
+
+    root = HTMLParser(html)
+    graph = _li_graph(root)
+    person = _li_person(graph, url)
+    name = _li_clean(person.get("name"))
+    if not name:
+        name = _li_node_text(root.css_first(".top-card-layout__title, h1[itemprop='name']"))
+    if not name:
+        return "", {}
+    canonical = urlsplit(url)._replace(query="", fragment="").geturl()
+    for value in (person.get("sameAs"), person.get("url")):
+        if isinstance(value, str) and _li_key(value) == _li_key(url):
+            canonical = value
+            break
+    headline = _li_node_text(root.css_first(".top-card-layout__headline"))
+    address = person.get("address") if isinstance(person.get("address"), dict) else {}
+    location = _li_clean(address.get("addressLocality") or address.get("addressRegion")
+                         or address.get("addressCountry"))
+    if not location:
+        location = _li_node_text(root.css_first(".top-card__subline-item"))
+    facts = []
+    if location:
+        facts.append(f"Location: {location}")
+    if person.get("disambiguatingDescription"):
+        facts.append(_li_clean(person["disambiguatingDescription"]))
+    stats = person.get("interactionStatistic")
+    for stat in _li_list(stats):
+        if not isinstance(stat, dict):
+            continue
+        kind = _li_clean(stat.get("interactionType") or stat.get("name"))
+        count = _n(stat.get("userInteractionCount"))
+        if count and ("Follow" in kind or "follow" in kind):
+            facts.append(f"Followers: {count}")
+            break
+    top = root.css_first(".top-card-layout")
+    match = re.search(r"([\d,]+\+?)\s+connections\b", _li_node_text(top), re.I)
+    if match:
+        facts.append(f"Connections: {match.group(1)}")
+    out = [f"# {name}"]
+    if headline:
+        out.append(headline)
+    if facts:
+        out.append("\n".join(facts))
+    out.append(f"Profile: {canonical}")
+
+    sections = {}
+    for section in root.css("section[data-section]"):
+        key = section.attributes.get("data-section") or ""
+        if key and key not in sections:
+            sections[key] = section
+    about = _li_html(person.get("description"))
+    if about:
+        out.append("## About\n\n" + about)
+    elif "summary" in sections:
+        got = _li_section(sections["summary"], canonical, max_items)
+        if got:
+            out.append(got)
+    # The public DOM includes current AND former roles; LinkedIn's graph splits
+    # them across worksFor and alumniOf and can therefore be incomplete alone.
+    experience = _li_section(sections["experience"], canonical, max_items) if "experience" in sections else ""
+    if experience:
+        out.append(experience)
+    else:
+        roles = _li_experience(person)
+        if roles:
+            out.append("## Experience\n\n" + "\n".join(_li_cap(roles, max_items)))
+    education_key = "educationsDetails" if "educationsDetails" in sections else "education"
+    if education_key in sections:
+        got = _li_section(sections[education_key], canonical, max_items)
+        if got:
+            out.append(got)
+    else:
+        education = _li_education(person)
+        if education:
+            out.append("## Education\n\n" + "\n".join(_li_cap(education, max_items)))
+    awards = [_li_clean(v) for v in _li_list(person.get("awards")) if _li_clean(v)]
+    if awards:
+        out.append("## Honors & Awards\n\n" + "\n".join("- " + v for v in _li_cap(awards, max_items)))
+    articles = _li_articles(graph) if person else []
+    if articles:
+        out.append("## Articles\n\n" + "\n".join(_li_cap(articles, max_items)))
+    activity = _li_activity(graph) if person else []
+    if activity:
+        out.append("## Activity\n\n" + "\n".join(_li_cap(activity, max_items)))
+
+    handled = {"summary", "experience", "educationsDetails", "education", "posts"}
+    if awards:
+        handled.add("honors-and-awards")
+    if articles:
+        handled.add("articles")
+    for key, section in sections.items():
+        if key in handled:
+            continue
+        got = _li_section(section, canonical, max_items)
+        if got:
+            out.append(got)
+    out.append("Public LinkedIn profile: only fields and entries returned in this response are "
+               "included. Additional details may require a signed-in session.")
+    record = {
+        "name": name,
+        "headline": headline,
+        "location": location,
+        "profile_url": canonical,
+        "connections": match.group(1) if match else "",
+        "current_roles": _li_current_roles(sections, person),
+        "detail_links": _li_detail_links(root, url),
+    }
+    return "\n\n".join(out), record
+
+
+def linkedin_profile_text(
+    html: str, url: str = "", *, max_items: int = _MAX_PROFILE_ITEMS,
+) -> str:
+    """The readable representation of :func:`linkedin_profile_data`."""
+    return linkedin_profile_data(html, url, max_items=max_items)[0]
 
 
 # ── doc_from_fetch hook ────────────────────────────────────────────────────
@@ -400,4 +1109,8 @@ def site_text(url: str, html: str, text: str, settings) -> str:
             return got
         if "__xClientTextFormatters" in text:
             return X_SCRIPT_JUNK.sub(" ", text)
+    if getattr(settings, "extract_linkedin_profiles", False) and is_linkedin_profile(url):
+        got = linkedin_profile_text(html, url)
+        if got:
+            return got
     return text
